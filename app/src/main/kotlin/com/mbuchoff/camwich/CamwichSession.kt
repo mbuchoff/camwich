@@ -266,8 +266,8 @@ class CamwichSession : LifecycleService() {
     private suspend fun startPairingLink(reader: Boolean) {
         val saved = pair ?: return
         holdWakeLock()
-        versionMismatch = false
         if (direct?.usePair(saved, tapped = true) == true) {
+            versionMismatch = false
             tapped = true
             waiting(wifiAvailable = true)
             log.write("tap accepted as ${if (reader) "reader" else "card"}")

@@ -39,14 +39,14 @@ class DirectLink(
     private var current: Pairing? = null
     private var job: Job? = null
     private var sockets = SocketOwnership()
-    private var attemptStarted = 0L
+    private val reconnect = ReconnectWindow()
     private var generation = 0
 
     suspend fun usePair(pair: Pairing?, tapped: Boolean = false): Boolean = change.withLock {
         val previous = current
         val sameNetwork = previous != null && pair != null && pair.id == previous.id
         val running = job?.isActive == true
-        if (sameNetwork && running && (!tapped || SystemClock.elapsedRealtime() - attemptStarted < RETAP_MS)) {
+        if (sameNetwork && running && (!tapped || !reconnect.canRestart(SystemClock.elapsedRealtime()))) {
             return@withLock false
         }
         if (previous == null && pair == null) return@withLock false
@@ -57,7 +57,7 @@ class DirectLink(
             val owner = SocketOwnership()
             sockets = owner
             val gen = generation
-            attemptStarted = SystemClock.elapsedRealtime()
+            reconnect.begin(SystemClock.elapsedRealtime())
             job = scope.launch {
                 var unreachableAttempts = 0
                 while (isActive) {
@@ -154,7 +154,13 @@ class DirectLink(
         try {
             connection.run(
                 hello(),
-                { packet -> withContext(Dispatchers.Main.immediate) { generation == gen && canConnect() && onHello(connection, packet) } },
+                { packet ->
+                    withContext(Dispatchers.Main.immediate) {
+                        val linked = generation == gen && canConnect() && onHello(connection, packet)
+                        if (linked) reconnect.linked()
+                        linked
+                    }
+                },
                 { packet -> withContext(Dispatchers.Main.immediate) { if (generation == gen) onPacket(connection, packet) } }
             )
         } catch (error: CancellationException) {
@@ -162,6 +168,7 @@ class DirectLink(
         } catch (_: Exception) {
             // A bad handshake, malformed envelope, or missing heartbeat ends this connection.
         } finally {
+            if (generation == gen) reconnect.linkLost(SystemClock.elapsedRealtime())
             onDisconnected(connection)
         }
     }
@@ -192,9 +199,5 @@ class DirectLink(
             sockets.forEach { runCatching { it.close() } }
             sockets.clear()
         }
-    }
-
-    private companion object {
-        const val RETAP_MS = 5_000L
     }
 }
