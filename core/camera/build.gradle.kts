@@ -17,3 +17,12 @@ dependencies {
     testImplementation(kotlin("test-junit"))
     testImplementation("org.json:json:20240303")
 }
+
+dependencies {
+    val cameraX = "1.4.2"
+    implementation("androidx.camera:camera-camera2:$cameraX")
+    implementation("androidx.camera:camera-lifecycle:$cameraX")
+    implementation("androidx.camera:camera-video:$cameraX")
+    implementation("androidx.lifecycle:lifecycle-runtime:2.8.7")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+}

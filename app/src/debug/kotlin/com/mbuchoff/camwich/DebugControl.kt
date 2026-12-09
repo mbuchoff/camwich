@@ -6,6 +6,7 @@ import android.content.Intent
 import com.mbuchoff.camwich.link.PinnedTls
 import com.mbuchoff.camwich.pairing.Identity
 import com.mbuchoff.camwich.pairing.Tap
+import com.mbuchoff.camwich.pairing.Role
 import java.net.InetAddress
 import java.net.Socket
 import java.util.Base64
@@ -45,6 +46,20 @@ class DebugControl : BroadcastReceiver() {
                     offer = null
                     active.finishRead(pending, decode(intent))
                     "ok"
+                }
+                "camera-fixture" -> {
+                    CamwichSession.state.value = CamwichSession.state.value.copy(linked = true, role = Role.CAMERA, waitingForTap = false)
+                    active.refreshCameraPermission()
+                    "ok"
+                }
+                "rec", "stop" -> {
+                    active.action(action)
+                    "ok"
+                }
+                "state" -> {
+                    val state = CamwichSession.state.value
+                    "ready=${state.cameraReady} role=${state.role?.wire} rec=${state.recording} ms=${state.recMs} " +
+                        "lens=${state.lens} jpeg=${CamwichSession.frame.value?.size ?: 0} clip=${state.lastClip} error=${state.error}"
                 }
                 else -> "unknown operation"
             }

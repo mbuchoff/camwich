@@ -39,6 +39,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.lifecycleScope
 import com.mbuchoff.camwich.pairing.PairDuty
+import com.mbuchoff.camwich.pairing.Role
 import kotlinx.coroutines.launch
 
 internal class SessionViewModel : ViewModel() {
@@ -84,7 +85,9 @@ class MainActivity : ComponentActivity() {
             var forget by remember { mutableStateOf(false) }
             MaterialTheme {
                 Surface(Modifier.fillMaxSize()) {
-                    Column(
+                    if (nearby && state.linked && !state.needsCamera) {
+                        LiveScreen(state, Modifier.fillMaxSize().safeDrawingPadding().padding(12.dp))
+                    } else Column(
                         modifier = Modifier.safeDrawingPadding().padding(24.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically)
@@ -105,7 +108,13 @@ class MainActivity : ComponentActivity() {
                         if (!nearby || state.needsCamera && state.linked) {
                             Button(onClick = ::openSettings) { Text("Open settings") }
                         } else if (state.waitingForTap) {
-                            Text("Open Camwich on both phones and touch them together.", textAlign = TextAlign.Center)
+                            if (state.role == Role.CAMERA && state.recording) {
+                                Text("● REC  ${recordingTime(state.recMs)}")
+                                state.error?.let { Text(it, textAlign = TextAlign.Center) }
+                                Button(onClick = { CamwichSession.active?.action("stop") }) { Text("Stop and save") }
+                            } else {
+                                Text("Open Camwich on both phones and touch them together.", textAlign = TextAlign.Center)
+                            }
                         }
                     }
                 }

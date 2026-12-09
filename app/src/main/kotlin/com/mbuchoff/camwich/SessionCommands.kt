@@ -1,0 +1,107 @@
+package com.mbuchoff.camwich
+
+import android.os.SystemClock
+import com.mbuchoff.camwich.link.PeerConnection
+import com.mbuchoff.camwich.pairing.Pairing
+import com.mbuchoff.camwich.protocol.Wire
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONObject
+
+internal class SessionCommands(
+    private val currentPair: () -> Pairing?,
+    private val applySwap: suspend (Pairing) -> Boolean,
+    private val runLocal: suspend (JSONObject) -> CommandResult,
+    private val failure: (String) -> Unit
+) {
+    private class Pending(val action: String, val result: CompletableDeferred<CommandResult>)
+    private val outstanding = mutableMapOf<Long, Pending>()
+    private val answered = LinkedHashMap<Long, Wire.Packet>()
+    private val incoming = Mutex()
+    private var peer: PeerConnection? = null
+    private var id = 0L
+    private var lastZoom = -100L
+
+    fun open(connection: PeerConnection) {
+        peer = connection
+        answered.clear()
+        lastZoom = -100
+    }
+
+    fun close(connection: PeerConnection) {
+        if (peer !== connection) return
+        peer = null
+        answered.clear()
+        outstanding.values.forEach {
+            val text = if (it.action == "stop") "STOP not confirmed" else "Connection lost"
+            it.result.complete(CommandResult(text))
+        }
+        outstanding.clear()
+    }
+
+    suspend fun send(action: String, lens: String? = null, zoom: Float? = null): CommandResult {
+        val connection = peer ?: return CommandResult("Connection lost")
+        when (action) {
+            "zoom" -> {
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastZoom < 100) return CommandResult()
+                lastZoom = now
+            }
+            "swap" -> if (outstanding.values.any { it.action == "swap" }) return CommandResult()
+        }
+        val commandId = ++id
+        val command = JSONObject().put("id", commandId).put("do", action)
+        lens?.let { command.put("lens", it) }
+        zoom?.let { command.put("zoom", it.toDouble()) }
+        val snapshot = if (action == "swap") currentPair() else null
+        val result = CompletableDeferred<CommandResult>()
+        outstanding[commandId] = Pending(action, result)
+        return try {
+            val transmitted = connection.sendControl(Wire.packet(Wire.Type.COMMAND, command))
+            val answer = if (transmitted) withTimeoutOrNull(2_000) { result.await() } else null
+            val confirmed = answer ?: CommandResult(if (action == "stop") "STOP not confirmed" else "Command not confirmed")
+            if (confirmed.error == null && snapshot != null && !applySwap(snapshot)) {
+                return CommandResult("Couldn't save the new role")
+            }
+            confirmed.error?.let(failure)
+            confirmed
+        } finally {
+            outstanding.remove(commandId)
+        }
+    }
+
+    suspend fun receive(connection: PeerConnection, packet: Wire.Packet) {
+        val body = packet.json()
+        val commandId = body.getLong("id")
+        require(commandId > 0)
+        when (packet.type) {
+            Wire.Type.COMMAND -> incoming.withLock {
+                if (peer !== connection) return@withLock
+                answered[commandId]?.let {
+                    connection.sendControl(it)
+                    return@withLock
+                }
+                val result = runLocal(body)
+                if (peer !== connection) return@withLock
+                val answer = JSONObject().put("id", commandId).put("ok", result.error == null)
+                result.error?.let { answer.put("error", it) }
+                result.clip?.let { answer.put("clip", it) }
+                val reply = Wire.packet(Wire.Type.ANSWER, answer)
+                answered[commandId] = reply
+                if (answered.size > 256) answered.remove(answered.keys.first())
+                connection.sendControl(reply)
+            }
+            Wire.Type.ANSWER -> {
+                if (peer !== connection) return
+                val error = if (body.getBoolean("ok")) null else body.optString("error", "Command refused")
+                val clip = if (body.isNull("clip")) null else body.getString("clip")
+                outstanding[commandId]?.result?.complete(CommandResult(error, clip))
+            }
+            else -> Unit
+        }
+    }
+}
+
+internal data class CommandResult(val error: String? = null, val clip: String? = null)
