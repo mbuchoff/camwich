@@ -36,7 +36,7 @@ class ClipLibrary(private val context: Context, private val phoneName: String) {
     val freeBytes: Long
         get() = StatFs(Environment.getExternalStorageDirectory().path).availableBytes
 
-    class RecordingTarget(val uri: Uri, val descriptor: ParcelFileDescriptor, val time: Long)
+    class RecordingTarget(val uri: Uri, val descriptor: ParcelFileDescriptor)
 
     fun begin(time: Long = System.currentTimeMillis()): RecordingTarget {
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.ROOT).format(Date(time))
@@ -51,7 +51,7 @@ class ClipLibrary(private val context: Context, private val phoneName: String) {
         try {
             check(pending.edit().putString(PENDING, uri.toString()).commit())
             val descriptor = checkNotNull(resolver.openFileDescriptor(uri, "rw"))
-            return RecordingTarget(uri, descriptor, time)
+            return RecordingTarget(uri, descriptor)
         } catch (error: Exception) {
             resolver.delete(uri, null, null)
             pending.edit().remove(PENDING).commit()
@@ -71,7 +71,10 @@ class ClipLibrary(private val context: Context, private val phoneName: String) {
         check(resolver.update(target.uri, values, null, null) == 1) { "Could not publish the recording" }
         pending.edit().remove(PENDING).commit()
         val bytes = resolver.openAssetFileDescriptor(target.uri, "r")?.use { it.length } ?: 0
-        return Clip(clipId(target.time, id), target.time, durationMs, bytes, phoneName)
+        val created = resolver.query(target.uri, arrayOf(MediaStore.Video.Media.DATE_ADDED), null, null, null)
+            ?.use { if (it.moveToFirst()) it.getLong(0) else null }
+        val time = checkNotNull(created) * 1_000
+        return Clip(clipId(time, id), time, durationMs, bytes, phoneName)
     }
 
     fun recover() {
@@ -88,7 +91,8 @@ class ClipLibrary(private val context: Context, private val phoneName: String) {
         require(limit in 1..201)
         val position = before?.let(::parseId)
         require(before == null || position != null)
-        val time = MediaStore.Video.Media.DATE_TAKEN
+        // The scanner may rewrite DATE_TAKEN from MP4 metadata after publication.
+        val time = MediaStore.Video.Media.DATE_ADDED
         val id = MediaStore.Video.Media._ID
         val where = buildString {
             append("${MediaStore.Video.Media.RELATIVE_PATH} = ?")
@@ -96,7 +100,7 @@ class ClipLibrary(private val context: Context, private val phoneName: String) {
             if (position != null) append(" AND ($time < ? OR ($time = ? AND $id < ?))")
         }
         val arguments = mutableListOf(PATH)
-        if (position != null) arguments.addAll(listOf(position.first.toString(), position.first.toString(), position.second.toString()))
+        if (position != null) arguments.addAll(listOf((position.first / 1_000).toString(), (position.first / 1_000).toString(), position.second.toString()))
         val columns = arrayOf(id, time, MediaStore.Video.Media.DURATION, MediaStore.Video.Media.SIZE)
         val query = Bundle().apply {
             putString("android:query-arg-sql-selection", where)
@@ -107,7 +111,7 @@ class ClipLibrary(private val context: Context, private val phoneName: String) {
         return resolver.query(collection, columns, query, null)?.use { cursor ->
             buildList {
                 while (size < limit && cursor.moveToNext()) {
-                    val timestamp = cursor.getLong(1)
+                    val timestamp = cursor.getLong(1) * 1_000
                     add(Clip(clipId(timestamp, cursor.getLong(0)), timestamp, cursor.getLong(2), cursor.getLong(3), phoneName))
                 }
             }
@@ -115,13 +119,13 @@ class ClipLibrary(private val context: Context, private val phoneName: String) {
     }
 
     fun uri(id: String): Uri? {
-        val (time, row) = parseId(id) ?: return null
+        val (_, row) = parseId(id) ?: return null
         val uri = ContentUris.withAppendedId(collection, row)
         return resolver.query(
-            uri, arrayOf(MediaStore.Video.Media.DATE_TAKEN),
+            uri, arrayOf(MediaStore.Video.Media._ID),
             "${MediaStore.Video.Media.RELATIVE_PATH} = ? AND ${MediaStore.Video.Media.IS_PENDING} = 0",
             arrayOf(PATH), null
-        )?.use { if (it.moveToFirst() && it.getLong(0) == time) uri else null }
+        )?.use { if (it.moveToFirst()) uri else null }
     }
 
     fun open(id: String): AssetFileDescriptor? = uri(id)?.let { resolver.openAssetFileDescriptor(it, "r") }

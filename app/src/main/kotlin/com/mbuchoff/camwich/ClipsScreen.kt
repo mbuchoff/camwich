@@ -18,6 +18,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -35,6 +37,9 @@ internal fun ClipsScreen(session: SessionState, media: MediaState, modifier: Mod
         LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             itemsIndexed(media.clips, key = { _, item -> "${item.ref.phoneId}:${item.ref.id}" }) { index, item ->
                 LaunchedEffect(item.ref, session.linked) { CamwichSession.active?.thumbnail(item.ref) }
+                val accessible by produceState(false, item.ref, session.linked) {
+                    value = session.linked || CamwichSession.active?.availableOffline(item.ref) == true
+                }
                 if (index + 5 >= media.clips.size && media.more) {
                     LaunchedEffect(media.clips.size) { CamwichSession.active?.nextClips() }
                 }
@@ -52,6 +57,7 @@ internal fun ClipsScreen(session: SessionState, media: MediaState, modifier: Mod
                         Column {
                             Text(DateFormat.getDateTimeInstance().format(Date(item.clip.time)), style = MaterialTheme.typography.titleSmall)
                             Text("${item.clip.phone} · ${recordingTime(item.clip.durationMs)}", style = MaterialTheme.typography.bodySmall)
+                            if (!accessible && !session.linked) Text("Available when reconnected", style = MaterialTheme.typography.bodySmall)
                         }
                     }
                 }

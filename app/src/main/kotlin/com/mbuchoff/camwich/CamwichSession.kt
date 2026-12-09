@@ -12,6 +12,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
 import android.os.PowerManager
 import android.os.SystemClock
 import android.os.VibrationEffect
@@ -28,6 +29,7 @@ import com.mbuchoff.camwich.pairing.PairStore
 import com.mbuchoff.camwich.pairing.Pairing
 import com.mbuchoff.camwich.pairing.Role
 import com.mbuchoff.camwich.pairing.Tap
+import com.mbuchoff.camwich.pairing.resolveRole
 import com.mbuchoff.camwich.protocol.LiveFrame
 import com.mbuchoff.camwich.protocol.Wire
 import kotlinx.coroutines.CoroutineScope
@@ -74,7 +76,7 @@ class CamwichSession : LifecycleService() {
     @Volatile private var identity: Identity? = null
     private var direct: DirectLink? = null
     @Volatile private var connected: PeerConnection? = null
-    private var camera: CameraEngine? = null
+    @Volatile private var camera: CameraEngine? = null
     private var clips: ClipLibrary? = null
     private var media: ClipMedia? = null
     private var firstLiveFrame = true
@@ -83,8 +85,13 @@ class CamwichSession : LifecycleService() {
     private val commands = SessionCommands({ pair }, ::swap, ::runCommand) { message ->
         state.update { it.copy(error = message) }
     }
-    private val shutdown = object : BroadcastReceiver() {
-        override fun onReceive(context: Context, intent: Intent) = endSession()
+    private val platformEvents = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            when (intent.action) {
+                Intent.ACTION_SHUTDOWN -> endSession()
+                WifiManager.WIFI_STATE_CHANGED_ACTION -> if (!state.value.linked) showUnpairedWifiState()
+            }
+        }
     }
     private var wakeLock: PowerManager.WakeLock? = null
     private var tapped = false
@@ -93,20 +100,19 @@ class CamwichSession : LifecycleService() {
     override fun onCreate() {
         super.onCreate()
         active = this
-        registerReceiver(shutdown, IntentFilter(Intent.ACTION_SHUTDOWN), Context.RECEIVER_NOT_EXPORTED)
+        registerReceiver(platformEvents, IntentFilter(Intent.ACTION_SHUTDOWN).apply {
+            addAction(WifiManager.WIFI_STATE_CHANGED_ACTION)
+        }, Context.RECEIVER_NOT_EXPORTED)
         getSystemService(NotificationManager::class.java).createNotificationChannel(
             NotificationChannel(CHANNEL, "Camwich session", NotificationManager.IMPORTANCE_LOW)
         )
         val power = getSystemService(PowerManager::class.java)
         wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Camwich:session")
         scope.launch {
-            var idleSince: Long? = null
+            val idle = SessionIdle()
             while (!stopped) {
-                val session = state.value
-                val idle = !(session.linked || session.recording || (onScreen.value && power.isInteractive))
-                val now = SystemClock.elapsedRealtime()
-                idleSince = if (idle) idleSince ?: now else null
-                if (idleSince != null && now - idleSince >= 600_000) endSession()
+                if (idle.expired(SystemClock.elapsedRealtime(), state.value.linked, localRecording(),
+                        onScreen.value && power.isInteractive)) endSession()
                 delay(1_000)
             }
         }
@@ -151,6 +157,8 @@ class CamwichSession : LifecycleService() {
         if (pair != null) {
             holdWakeLock()
             direct?.usePair(pair)
+        } else {
+            showUnpairedWifiState()
         }
     }
 
@@ -232,7 +240,14 @@ class CamwichSession : LifecycleService() {
 
     private fun acceptingTap() = !stopped && onScreen.value && state.value.nfcReady && !state.value.linked
 
-    private fun localRecording() = state.value.let { it.role == Role.CAMERA && it.recording }
+    private fun localRecording() = camera?.isRecording() == true ||
+        state.value.let { it.role == Role.CAMERA && it.recording }
+
+    private fun showUnpairedWifiState() {
+        if (pair != null) return
+        val enabled = getSystemService(WifiManager::class.java)?.isWifiEnabled == true
+        state.update { it.copy(headline = if (enabled) "Tap phones to pair" else "Turn on Wi-Fi to connect") }
+    }
 
     private fun blockedTap() {
         state.update { it.copy(headline = "Stop and save before pairing a different phone") }
@@ -266,6 +281,7 @@ class CamwichSession : LifecycleService() {
             tapped = false
             versionMismatch = false
             state.value = SessionState(nfcReady = true)
+            showUnpairedWifiState()
         }
     }
 
@@ -293,13 +309,10 @@ class CamwichSession : LifecycleService() {
         }
         val theirs = requireNotNull(Role.parse(hello.getString("role")))
         val theirSwaps = hello.getLong("swaps").also { require(it >= 0) }
-        val role = if (theirs != saved.role) saved.role else when {
-            theirSwaps > saved.swaps -> theirs.other()
-            theirSwaps == saved.swaps && !saved.host -> theirs.other()
-            else -> saved.role
-        }
-        if ((role != saved.role || theirSwaps > saved.swaps) &&
-            !savePair(saved.withRole(role, maxOf(saved.swaps, theirSwaps)))) return false
+        val resolved = resolveRole(saved.role, saved.swaps, saved.host, theirs, theirSwaps)
+        val role = resolved.role
+        if ((role != saved.role || resolved.swaps != saved.swaps) &&
+            !savePair(saved.withRole(role, resolved.swaps))) return false
         connected = connection
         commands.open(connection)
         media?.attach(connection, saved.peer.id, role == Role.CAMERA)
@@ -347,6 +360,8 @@ class CamwichSession : LifecycleService() {
     internal fun openLatestClip() = media?.showRecent()
     internal fun selectClip(ref: ClipRef) = media?.select(ref)
     internal fun nextClips() = media?.nextPage()
+    internal suspend fun availableOffline(ref: ClipRef) = media?.availableOffline(ref) == true
+    internal fun savedClipUri(id: String) = clips?.uri(id)
     internal fun thumbnail(ref: ClipRef) = media?.thumbnail(ref)
     internal fun showPrompt() = media?.showPrompt()
     internal fun leaveMedia() = media?.leave()
@@ -454,7 +469,7 @@ class CamwichSession : LifecycleService() {
         connected?.sendFrame(next.packet())
     }
 
-    private fun receive(connection: PeerConnection, packet: Wire.Packet) {
+    private suspend fun receive(connection: PeerConnection, packet: Wire.Packet) {
         if (connection !== connected) return
         when (packet.type) {
             Wire.Type.COMMAND, Wire.Type.ANSWER -> scope.launch {
@@ -485,21 +500,14 @@ class CamwichSession : LifecycleService() {
                 if (state.value.role != Role.REMOTE) return
                 val incoming = LiveFrame.decode(packet)
                 frame.value = incoming.jpeg
+                state.update { if (it.cameraReady) it else it.copy(cameraReady = true) }
                 media?.frame(incoming)
                 if (firstLiveFrame) {
                     firstLiveFrame = false
                     log.write("first live frame received")
                 }
             }
-            Wire.Type.LIST, Wire.Type.CLIPS, Wire.Type.GET, Wire.Type.CLIP_DATA -> scope.launch {
-                try {
-                    media?.receive(connection, packet)
-                } catch (error: IllegalArgumentException) {
-                    connection.close()
-                } catch (error: org.json.JSONException) {
-                    connection.close()
-                }
-            }
+            Wire.Type.LIST, Wire.Type.CLIPS, Wire.Type.GET, Wire.Type.CLIP_DATA -> media?.receive(connection, packet)
             else -> Unit
         }
     }
@@ -545,7 +553,7 @@ class CamwichSession : LifecycleService() {
         stopped = true
         if (onScreen.value) closeScreen.tryEmit(Unit)
         scope.launch {
-            if (state.value.role == Role.REMOTE && state.value.linked && state.value.recording) {
+            if (state.value.role == Role.REMOTE && state.value.linked) {
                 commands.send("stop")
             }
             withTimeoutOrNull(3_000) { camera?.close() }
@@ -558,7 +566,7 @@ class CamwichSession : LifecycleService() {
 
     override fun onDestroy() {
         active = null
-        unregisterReceiver(shutdown)
+        unregisterReceiver(platformEvents)
         connected?.close()
         media?.close()
         frame.value = null

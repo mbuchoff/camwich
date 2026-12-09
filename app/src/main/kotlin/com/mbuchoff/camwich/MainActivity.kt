@@ -33,6 +33,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextAlign
@@ -84,13 +85,17 @@ class MainActivity : ComponentActivity() {
         setContent {
             val state by model.state.collectAsState()
             val media by CamwichSession.mediaState.collectAsState()
+            val replayState = rememberSaveableStateHolder()
             BackHandler(media.screen != RemoteScreen.LIVE) { CamwichSession.active?.leaveMedia() }
             var forget by remember { mutableStateOf(false) }
             MaterialTheme {
                 Surface(Modifier.fillMaxSize()) {
                     val screen = Modifier.fillMaxSize().safeDrawingPadding().padding(12.dp)
                     if (state.role == Role.REMOTE && media.screen == RemoteScreen.REPLAY && media.viewing != null) {
-                        ReplayScreen(state, media, screen)
+                        val ref = requireNotNull(media.viewing).ref
+                        replayState.SaveableStateProvider("${ref.phoneId}:${ref.id}") {
+                            ReplayScreen(state, media, screen)
+                        }
                     } else if (state.role == Role.REMOTE && media.screen == RemoteScreen.CLIPS) {
                         ClipsScreen(state, media, screen)
                     } else if (nearby && state.linked && !state.needsCamera) {

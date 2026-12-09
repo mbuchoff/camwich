@@ -1,7 +1,9 @@
 #!/bin/sh
 set -eu
 exec python3 - "$@" 3<&0 <<'PY'
+import os
 import re
+from pathlib import Path
 import subprocess
 import sys
 
@@ -10,8 +12,31 @@ def git(*args):
 
 protected = re.compile(rb"(^|/)(?:\.signing|\.gradle|build)(?:/|$)|(?:^|/)local\.properties$|\.(?:jks|keystore)$|(?:^|/)[^/]*backup[^/]*\.xml$", re.I)
 token = re.compile(rb"\b(?:github_pat_[a-zA-Z0-9_]{20,}|gh[pousr]_[a-zA-Z0-9]{20,})\b|(?i:password|passphrase|storePassword|keyPassword)\s*[:=]\s*['\"]?[a-zA-Z0-9_+./!@#%-]{12,}")
+def private_values():
+    values = []
+    configured = os.environ.get("CAMWICH_SIGNING_DIR")
+    root = Path(git("rev-parse", "--show-toplevel").decode().strip())
+    signing = (Path(configured) if configured else root.parent / ".signing") / "keystore.properties"
+    if signing.is_file():
+        for line in signing.read_text().splitlines():
+            key, separator, value = line.partition("=")
+            if separator and key.strip() in {"storePassword", "keyPassword"}:
+                values.append(value.strip().encode())
+    candidate = os.environ.get("GITHUB_PAT_MBUCHOFF")
+    if candidate:
+        values.append(candidate.encode())
+    fixture = os.environ.get("CAMWICH_PRIVATE_VALUES_FILE")
+    if fixture:
+        values.extend(Path(fixture).read_bytes().splitlines())
+    return tuple(value for value in values if value)
+
+values = private_values()
+
+def has_secret(payload):
+    return token.search(payload) or any(value in payload for value in values)
+
 if len(sys.argv) > 1 and sys.argv[1] == "--text":
-    if any(token.search(open(path, "rb").read()) for path in sys.argv[2:]):
+    if any(has_secret(Path(path).read_bytes()) for path in sys.argv[2:]):
         sys.exit("Public text contains a possible credential.")
     sys.exit(0)
 
@@ -31,6 +56,6 @@ for commit in commits:
     sha = commit.decode("ascii")
     if any(protected.search(path) for path in git("ls-tree", "-rz", "--name-only", sha).split(b"\0")):
         sys.exit(f"Commit {sha[:12]} contains a protected path.")
-    if token.search(git("show", "-s", "--format=%B", sha)):
+    if has_secret(git("show", "-s", "--format=%B", sha)):
         sys.exit(f"Commit {sha[:12]} contains a possible credential in its message.")
 PY

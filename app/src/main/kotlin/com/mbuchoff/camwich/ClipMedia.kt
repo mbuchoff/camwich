@@ -70,6 +70,7 @@ internal class ClipMedia(
     private var lastUnflaggedUs = 0L
     private var firstFlag = true
     private var promptFrom: RemoteScreen = RemoteScreen.LIVE
+    private var replayFrom: RemoteScreen = RemoteScreen.LIVE
 
     fun attach(peer: PeerConnection, partnerId: String, isCamera: Boolean) {
         if (peerId != null && peerId != partnerId) resetSelection()
@@ -118,11 +119,13 @@ internal class ClipMedia(
         }
     }
 
-    fun frame(frame: LiveFrame) {
+    suspend fun frame(frame: LiveFrame) {
         if (observed && beganOnLink && frame.recording) {
             if (firstFlag && (lastUnflaggedUs == 0L || frame.timeUs - lastUnflaggedUs > 170_000)) spool.lostLink()
             firstFlag = false
-            runCatching { spool.frame(frame) }.onFailure { spool.lostLink() }
+            withContext(Dispatchers.IO) {
+                runCatching { spool.frame(frame) }.onFailure { spool.lostLink() }
+            }
         }
         if (!frame.recording) lastUnflaggedUs = frame.timeUs
     }
@@ -166,14 +169,16 @@ internal class ClipMedia(
         if (currentState.value.screen == RemoteScreen.PROMPT) {
             currentState.update { it.copy(screen = promptFrom) }
         } else {
+            val back = if (currentState.value.screen == RemoteScreen.REPLAY) replayFrom else RemoteScreen.LIVE
             leaveViewer()
-            currentState.update { it.copy(screen = RemoteScreen.LIVE) }
+            currentState.update { it.copy(screen = back) }
         }
     }
 
     fun select(ref: ClipRef) {
         if (camera) return
         if (currentState.value.viewing?.ref == ref) return
+        if (currentState.value.screen != RemoteScreen.REPLAY) replayFrom = currentState.value.screen
         leaveViewer()
         val instant = remembered?.takeIf { it.first == ref }?.second
         currentState.update {
@@ -192,6 +197,10 @@ internal class ClipMedia(
                 resume(ref)
             }
         }
+    }
+
+    suspend fun availableOffline(ref: ClipRef): Boolean = withContext(Dispatchers.IO) {
+        if (ref.phoneId == localId) library.uri(ref.id) != null else copies.has(ref)
     }
 
     fun nextPage() {
@@ -325,6 +334,10 @@ internal class ClipMedia(
                             sendData(link, ClipData(id, ClipPart.VIDEO, from, 0, ByteArray(0)))
                             return@launch
                         }
+                        if (from == total) {
+                            sendData(link, ClipData(id, ClipPart.VIDEO, from, total, ByteArray(0)))
+                            return@launch
+                        }
                         asset.createInputStream().use { input ->
                             input.channel.position(asset.startOffset + from)
                             var offset = from
@@ -335,7 +348,7 @@ internal class ClipMedia(
                                     sendData(link, ClipData(id, ClipPart.VIDEO, offset, 0, ByteArray(0)))
                                     return@launch
                                 }
-                                sendData(link, ClipData(id, ClipPart.VIDEO, offset, total, bytes))
+                                if (!sendData(link, ClipData(id, ClipPart.VIDEO, offset, total, bytes))) return@launch
                                 offset += bytes.size
                             }
                         }
@@ -345,12 +358,11 @@ internal class ClipMedia(
         }
     }
 
-    private suspend fun sendData(link: PeerConnection, data: ClipData) {
-        try {
-            link.sendClip(data.packet())
-        } catch (_: kotlinx.coroutines.channels.ClosedSendChannelException) {
-            // The receiver requests the remaining bytes on the next link.
-        }
+    private suspend fun sendData(link: PeerConnection, data: ClipData): Boolean = try {
+        link.sendClip(data.packet())
+        true
+    } catch (_: kotlinx.coroutines.channels.ClosedSendChannelException) {
+        false
     }
 
     suspend fun receive(link: PeerConnection, packet: Wire.Packet) {

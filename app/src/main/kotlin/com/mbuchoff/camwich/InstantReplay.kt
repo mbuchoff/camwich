@@ -23,7 +23,7 @@ internal class InstantReplay(private val directory: File) : AutoCloseable {
     private var file: File? = null
     private var output: RandomAccessFile? = null
     private var index = ArrayList<Picture>()
-    private var partial = false
+    @Volatile private var partial = false
     private var firstTimestamp = 0L
 
     init {

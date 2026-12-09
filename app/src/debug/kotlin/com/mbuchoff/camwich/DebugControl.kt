@@ -3,26 +3,19 @@ package com.mbuchoff.camwich
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import com.mbuchoff.camwich.link.PinnedTls
-import com.mbuchoff.camwich.pairing.Identity
 import com.mbuchoff.camwich.pairing.Tap
 import com.mbuchoff.camwich.pairing.Role
-import java.net.InetAddress
-import java.net.Socket
 import java.util.Base64
-import java.util.concurrent.FutureTask
-import java.util.concurrent.TimeUnit
-import javax.net.ssl.SSLSocket
 
 class DebugControl : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != "com.mbuchoff.camwich.DEBUG") return
         val session = CamwichSession.active
         val action = intent.getStringExtra("operation")
-        if (action == "tls-loopback") {
+        if (action == "tls-loopback" || action == "tls-reject") {
             val completion = goAsync()
             Thread {
-                val result = runCatching { tlsLoopback(context) }
+                val result = runCatching { TlsFixture.run(context, reject = action == "tls-reject") }
                 completion.resultData = result.getOrElse {
                     android.util.Log.w("CamwichTlsFixture", "Loopback client failed", it)
                     "failed: ${it.javaClass.simpleName}"
@@ -59,8 +52,20 @@ class DebugControl : BroadcastReceiver() {
                     active.refreshCameraPermission()
                     "ok"
                 }
+                "offline-fixture" -> {
+                    val state = CamwichSession.state.value
+                    check(state.role == Role.REMOTE)
+                    CamwichSession.state.value = state.copy(linked = false, headline = "Reconnecting…", waitingForTap = true)
+                    "ok"
+                }
                 "rec", "stop" -> {
                     active.action(action)
+                    "ok"
+                }
+                "delete-test-clip" -> {
+                    val id = requireNotNull(intent.getStringExtra("clip"))
+                    val uri = checkNotNull(active.savedClipUri(id))
+                    check(context.contentResolver.delete(uri, null, null) == 1)
                     "ok"
                 }
                 "state" -> {
@@ -71,40 +76,6 @@ class DebugControl : BroadcastReceiver() {
                 else -> "unknown operation"
             }
         }.getOrElse { "refused: ${it.javaClass.simpleName}" }
-    }
-
-    private fun tlsLoopback(context: Context): String {
-        val local = Identity.open(context)
-        val loopback = InetAddress.getLoopbackAddress()
-        val tls = PinnedTls(local.key, local.phone.key)
-        tls.listen(loopback, 0).use { server ->
-            server.soTimeout = 3_000
-            val accepted = FutureTask {
-                (server.accept() as SSLSocket).use { connection ->
-                    connection.soTimeout = 3_000
-                    connection.startHandshake()
-                    check(connection.inputStream.read() == 42)
-                    connection.outputStream.write(29)
-                    connection.session.protocol
-                }
-            }
-            Thread({
-                accepted.run()
-                runCatching { accepted.get() }.onFailure {
-                    android.util.Log.w("CamwichTlsFixture", "Loopback server failed", it)
-                }
-            }, "Camwich TLS fixture").start()
-            Socket().use { raw ->
-                tls.connect(raw, loopback, server.localPort).use { connection ->
-                    connection.soTimeout = 3_000
-                    connection.startHandshake()
-                    connection.outputStream.write(42)
-                    check(connection.inputStream.read() == 29)
-                    check(connection.session.protocol == accepted.get(3, TimeUnit.SECONDS))
-                    return "ok: ${connection.session.protocol} mutual authentication"
-                }
-            }
-        }
     }
 
     private fun encode(bytes: ByteArray): String = Base64.getEncoder().encodeToString(bytes)

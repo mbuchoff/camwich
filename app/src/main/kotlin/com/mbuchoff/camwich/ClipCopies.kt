@@ -14,6 +14,8 @@ internal class ClipCopies(context: Context) {
         directory.listFiles()?.filter { it.name.startsWith("temporary-") }?.forEach(File::delete)
     }
 
+    fun has(ref: ClipRef): Boolean = paths(ref, temporary = false).first.isFile
+
     fun cached(ref: ClipRef): File? = paths(ref, temporary = false).first.takeIf(File::isFile)?.apply {
         setLastModified(System.currentTimeMillis())
     }

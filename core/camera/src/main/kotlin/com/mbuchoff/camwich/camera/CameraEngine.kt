@@ -78,7 +78,7 @@ class CameraEngine(
     private var status = CameraStatus()
     private var target: ClipLibrary.RecordingTarget? = null
     private var recording: Recording? = null
-    private var finishing: CompletableDeferred<Clip?>? = null
+    @Volatile private var finishing: CompletableDeferred<Clip?>? = null
     private var calibration: Job? = null
     private var timer: Job? = null
     private var binding = false
@@ -104,8 +104,10 @@ class CameraEngine(
         if (binding || camera != null || stopped) return
         binding = true
         try {
+            val newest = withContext(Dispatchers.IO) { runCatching { clips.page(null, 1).firstOrNull() }.getOrNull() }
             val instance = getProvider()
             if (stopped) return
+            if (status.lastClip == null) publish(status.copy(lastClip = newest))
             provider = instance
             available = library.available(instance.availableCameraInfos)
             val lens = available.firstOrNull { it.id == library.currentId() } ?: available.firstOrNull()

@@ -29,7 +29,7 @@ class DirectLink(
     private val onWaiting: (Boolean) -> Unit,
     private val hello: () -> Wire.Packet,
     private val onHello: (PeerConnection, Wire.Packet) -> Boolean,
-    private val onPacket: (PeerConnection, Wire.Packet) -> Unit,
+    private val onPacket: suspend (PeerConnection, Wire.Packet) -> Unit,
     private val onDisconnected: (PeerConnection) -> Unit
 ) {
     private val network = DirectNetwork(context)
