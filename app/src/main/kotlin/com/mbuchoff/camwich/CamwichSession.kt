@@ -71,6 +71,7 @@ class CamwichSession : LifecycleService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val store by lazy { PairStore(this) }
     private val log by lazy { EventLog(this) }
+    private val appVersion by lazy { packageManager.getPackageInfo(packageName, 0).versionName.orEmpty() }
     private var stopped = false
     @Volatile private var pair: Pairing? = null
     @Volatile private var identity: Identity? = null
@@ -293,7 +294,7 @@ class CamwichSession : LifecycleService() {
         val phone = requireNotNull(identity).phone
         return Wire.packet(Wire.Type.HELLO, JSONObject()
             .put("v", Wire.VERSION)
-            .put("app", "1.0.0")
+            .put("app", appVersion)
             .put("name", phone.name)
             .put("role", saved.role.wire)
             .put("swaps", saved.swaps))
@@ -306,7 +307,7 @@ class CamwichSession : LifecycleService() {
             versionMismatch = true
             val theirVersion = hello.getString("app").take(32)
             state.update {
-                it.copy(headline = "Update Camwich on ${saved.peer.name} (it has $theirVersion; this phone has 1.0.0)")
+                it.copy(headline = "Update Camwich on ${saved.peer.name} (it has $theirVersion; this phone has $appVersion)")
             }
             return false
         }

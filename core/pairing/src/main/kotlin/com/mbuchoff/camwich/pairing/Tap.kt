@@ -1,5 +1,6 @@
 package com.mbuchoff.camwich.pairing
 
+import com.mbuchoff.camwich.protocol.Wire
 import org.json.JSONObject
 import java.security.SecureRandom
 import java.util.Locale
@@ -62,7 +63,7 @@ class Pairing(
 }
 
 object Tap {
-    const val VERSION = 1
+    const val VERSION = Wire.VERSION
     private val random = SecureRandom()
     private const val ALPHABET = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
     private val identifier = Regex("[a-f0-9]{8}")

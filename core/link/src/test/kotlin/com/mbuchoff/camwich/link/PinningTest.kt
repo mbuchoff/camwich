@@ -12,11 +12,13 @@ import java.security.cert.CertificateNotYetValidException
 import java.security.cert.X509Certificate
 import java.time.Instant
 import java.util.Date
+import java.util.UUID
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 
 class PinningTest {
     @get:Rule val temp = TemporaryFolder()
+    private val fixturePassword = UUID.randomUUID().toString()
 
     @Test
     fun `a matching pinned key is accepted in both directions when its certificate has expired or is not yet valid`() {
@@ -46,20 +48,17 @@ class PinningTest {
 
     private fun certificate(file: File, alias: String): X509Certificate {
         val store = KeyStore.getInstance("PKCS12")
-        file.inputStream().use { store.load(it, FIXTURE_PASSWORD.toCharArray()) }
+        file.inputStream().use { store.load(it, fixturePassword.toCharArray()) }
         return store.getCertificate(alias) as X509Certificate
     }
 
     private fun keytool(vararg args: String) {
         val executable = File(System.getProperty("java.home"), "bin/keytool")
         val process = ProcessBuilder(listOf(executable.path, *args, "-storetype", "PKCS12",
-            "-storepass", FIXTURE_PASSWORD, "-keypass", FIXTURE_PASSWORD, "-noprompt"))
+            "-storepass", fixturePassword, "-keypass", fixturePassword, "-noprompt"))
             .redirectErrorStream(true).start()
         val output = process.inputStream.bufferedReader().use { it.readText() }
         assertEquals(0, process.waitFor(), output)
     }
 
-    companion object {
-        private const val FIXTURE_PASSWORD = "CamwichFixture"
-    }
 }
