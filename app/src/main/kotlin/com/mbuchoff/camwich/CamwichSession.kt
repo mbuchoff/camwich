@@ -392,7 +392,7 @@ class CamwichSession : LifecycleService() {
         if (action == "swap") {
             if (state.value.recording || engine?.isRecording() == true) return CommandResult("Stop recording before swapping")
             val snapshot = pair ?: return CommandResult("Connection lost")
-            return if (swap(snapshot)) CommandResult() else CommandResult("Couldn't save the new role")
+            return swap(snapshot)
         }
         if (state.value.role != Role.CAMERA) return CommandResult("This phone is the remote")
         return when (action) {
@@ -415,13 +415,14 @@ class CamwichSession : LifecycleService() {
         }
     }
 
-    private suspend fun swap(snapshot: Pairing): Boolean {
-        val current = pair ?: return false
-        if (current.id != snapshot.id) return false
-        if (current.swaps > snapshot.swaps) return true
-        if (camera?.isRecording() == true || current.swaps == Long.MAX_VALUE) return false
+    private suspend fun swap(snapshot: Pairing): CommandResult {
+        val current = pair ?: return CommandResult("Connection lost")
+        if (current.id != snapshot.id) return CommandResult("Connection lost")
+        if (current.swaps > snapshot.swaps) return CommandResult()
+        if (camera?.isRecording() == true) return CommandResult("Stop recording before swapping")
+        if (current.swaps == Long.MAX_VALUE) return CommandResult("Couldn't save the new role")
         val updated = current.withRole(current.role.other(), current.swaps + 1)
-        if (!savePair(updated)) return false
+        if (!savePair(updated)) return CommandResult("Couldn't save the new role")
         camera?.close()
         camera = null
         frame.value = null
@@ -431,10 +432,11 @@ class CamwichSession : LifecycleService() {
             it.copy(role = updated.role, lensButtons = emptyList(), cameraReady = false, recording = false,
                 error = null, lastClip = null, needsCamera = false)
         }
-        media?.changeRole(updated.role == Role.CAMERA)
         log.write("roles swapped; role=${updated.role.wire} host=${updated.host}")
-        refreshCameraPermission()
-        return true
+        return CommandResult(afterReply = {
+            media?.changeRole(updated.role == Role.CAMERA)
+            refreshCameraPermission()
+        })
     }
 
     private fun cameraStatus(status: CameraStatus) {
@@ -477,9 +479,11 @@ class CamwichSession : LifecycleService() {
     private suspend fun receive(connection: PeerConnection, packet: Wire.Packet) {
         if (connection !== connected) return
         when (packet.type) {
-            Wire.Type.COMMAND, Wire.Type.ANSWER -> scope.launch {
+            Wire.Type.COMMAND -> scope.launch {
                 runCatching { commands.receive(connection, packet) }.onFailure { connection.close() }
             }
+            // Apply a confirmed Swap before the packet after its answer is read.
+            Wire.Type.ANSWER -> commands.receive(connection, packet)
             Wire.Type.CAMERA_INFO -> {
                 if (state.value.role != Role.REMOTE) return
                 val info = packet.json()

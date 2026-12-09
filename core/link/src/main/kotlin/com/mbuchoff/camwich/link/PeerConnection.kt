@@ -13,13 +13,17 @@ import java.io.DataOutputStream
 import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.SSLSocket
 
-class PeerConnection internal constructor(private val socket: SSLSocket) {
+fun interface ControlChannel {
+    fun sendControl(packet: Wire.Packet): Boolean
+}
+
+class PeerConnection internal constructor(private val socket: SSLSocket) : ControlChannel {
     private val controls = Channel<Wire.Packet>(64)
     private val clips = Channel<Wire.Packet>(1)
     private val frame = AtomicReference<Wire.Packet?>()
     private val outgoing = Channel<Unit>(Channel.CONFLATED)
 
-    fun sendControl(packet: Wire.Packet): Boolean {
+    override fun sendControl(packet: Wire.Packet): Boolean {
         val accepted = controls.trySend(packet).isSuccess
         if (accepted) outgoing.trySend(Unit) else close()
         return accepted

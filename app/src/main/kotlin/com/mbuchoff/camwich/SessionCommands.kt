@@ -1,7 +1,7 @@
 package com.mbuchoff.camwich
 
 import android.os.SystemClock
-import com.mbuchoff.camwich.link.PeerConnection
+import com.mbuchoff.camwich.link.ControlChannel
 import com.mbuchoff.camwich.pairing.Pairing
 import com.mbuchoff.camwich.protocol.Wire
 import kotlinx.coroutines.CompletableDeferred
@@ -12,27 +12,31 @@ import org.json.JSONObject
 
 internal class SessionCommands(
     private val currentPair: () -> Pairing?,
-    private val applySwap: suspend (Pairing) -> Boolean,
+    private val applySwap: suspend (Pairing) -> CommandResult,
     private val runLocal: suspend (JSONObject) -> CommandResult,
     private val failure: (String) -> Unit
 ) {
-    private class Pending(val action: String, val result: CompletableDeferred<CommandResult>)
+    private class Pending(
+        val action: String,
+        val swapFrom: Pairing?,
+        val result: CompletableDeferred<CommandResult>
+    )
     private val outstanding = mutableMapOf<Long, Pending>()
     private val answered = LinkedHashMap<Long, Wire.Packet>()
     private val incoming = Mutex()
-    private var peer: PeerConnection? = null
+    private var peer: ControlChannel? = null
     private var id = 0L
     private var highestReceived = 0L
     private var lastZoom = -100L
 
-    fun open(connection: PeerConnection) {
+    fun open(connection: ControlChannel) {
         peer = connection
         answered.clear()
         lastZoom = -100
         highestReceived = 0
     }
 
-    fun close(connection: PeerConnection) {
+    fun close(connection: ControlChannel) {
         if (peer !== connection) return
         peer = null
         answered.clear()
@@ -59,14 +63,11 @@ internal class SessionCommands(
         zoom?.let { command.put("zoom", it.toDouble()) }
         val snapshot = if (action == "swap") currentPair() else null
         val result = CompletableDeferred<CommandResult>()
-        outstanding[commandId] = Pending(action, result)
+        outstanding[commandId] = Pending(action, snapshot, result)
         return try {
             val transmitted = connection.sendControl(Wire.packet(Wire.Type.COMMAND, command))
             val answer = if (transmitted) withTimeoutOrNull(2_000) { result.await() } else null
             val confirmed = answer ?: CommandResult(if (action == "stop") "STOP not confirmed" else "Command not confirmed")
-            if (confirmed.error == null && snapshot != null && !applySwap(snapshot)) {
-                return CommandResult("Couldn't save the new role")
-            }
             confirmed.error?.let(failure)
             confirmed
         } finally {
@@ -74,7 +75,7 @@ internal class SessionCommands(
         }
     }
 
-    suspend fun receive(connection: PeerConnection, packet: Wire.Packet) {
+    suspend fun receive(connection: ControlChannel, packet: Wire.Packet) {
         val body = packet.json()
         val commandId = body.getLong("id")
         require(commandId > 0)
@@ -100,16 +101,26 @@ internal class SessionCommands(
                 answered[commandId] = reply
                 if (answered.size > 256) answered.remove(answered.keys.first())
                 connection.sendControl(reply)
+                result.afterReply?.invoke()
             }
             Wire.Type.ANSWER -> {
                 if (peer !== connection) return
+                val pending = outstanding[commandId] ?: return
+                if (pending.result.isCompleted) return
                 val error = if (body.getBoolean("ok")) null else body.optString("error", "Command refused")
                 val clip = if (body.isNull("clip")) null else body.getString("clip")
-                outstanding[commandId]?.result?.complete(CommandResult(error, clip))
+                val swapFrom = pending.swapFrom
+                val result = if (error == null && swapFrom != null) applySwap(swapFrom) else CommandResult(error, clip)
+                result.afterReply?.invoke()
+                pending.result.complete(result)
             }
             else -> Unit
         }
     }
 }
 
-internal data class CommandResult(val error: String? = null, val clip: String? = null)
+internal data class CommandResult(
+    val error: String? = null,
+    val clip: String? = null,
+    val afterReply: (() -> Unit)? = null
+)

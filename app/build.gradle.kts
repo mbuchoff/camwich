@@ -56,4 +56,5 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-service:2.8.7")
     implementation("androidx.media3:media3-exoplayer:1.5.1")
     testImplementation(kotlin("test-junit"))
+    testImplementation("org.json:json:20240303")
 }
