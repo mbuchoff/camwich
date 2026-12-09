@@ -112,7 +112,7 @@ class CamwichSession : LifecycleService() {
             val idle = SessionIdle()
             while (!stopped) {
                 if (idle.expired(SystemClock.elapsedRealtime(), state.value.linked, localRecording(),
-                        onScreen.value && power.isInteractive)) endSession()
+                        onScreen.value && power.isInteractive, SessionLimits.idleMs)) endSession()
                 delay(1_000)
             }
         }
@@ -151,7 +151,10 @@ class CamwichSession : LifecycleService() {
         clips = library
         media = ClipMedia(this, scope, library, local.phone.id, mediaState)
         pair = store.read()
-        direct = DirectLink(this, scope, local, ::waiting, ::hello, ::connected, ::receive, ::disconnected)
+        direct = DirectLink(
+            this, scope, local, SessionLimits::canConnect,
+            ::waiting, ::hello, ::connected, ::receive, ::disconnected, log::write
+        )
         state.update { it.copy(nfcReady = true) }
         log.write("session started")
         if (pair != null) {
@@ -362,9 +365,10 @@ class CamwichSession : LifecycleService() {
     internal fun nextClips() = media?.nextPage()
     internal suspend fun availableOffline(ref: ClipRef) = media?.availableOffline(ref) == true
     internal fun savedClipUri(id: String) = clips?.uri(id)
+    internal fun closeConnection() = connected?.close()
     internal fun thumbnail(ref: ClipRef) = media?.thumbnail(ref)
     internal fun showPrompt() = media?.showPrompt()
-    internal fun leaveMedia() = media?.leave()
+    internal fun leaveMedia() = media?.leave(state.value.linked)
 
     internal fun action(action: String, lens: String? = null, zoom: Float? = null) {
         scope.launch {
@@ -466,7 +470,7 @@ class CamwichSession : LifecycleService() {
     private fun localFrame(next: LiveFrame) {
         if (state.value.role != Role.CAMERA) return
         frame.value = next.jpeg
-        connected?.sendFrame(next.packet())
+        if (!next.recording || SessionLimits.keepRecordingFrame()) connected?.sendFrame(next.packet())
     }
 
     private suspend fun receive(connection: PeerConnection, packet: Wire.Packet) {

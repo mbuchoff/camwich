@@ -48,7 +48,7 @@ internal class ClipMedia(
     private val localId: String,
     private val currentState: MutableStateFlow<MediaState>
 ) {
-    private val copies = ClipCopies(context)
+    private val copies = ClipCopies(context.cacheDir.resolve("clip-copies"))
     private val spool = InstantReplay(context.cacheDir.resolve("instant"))
     private var connection: PeerConnection? = null
     private var peerId: String? = null
@@ -165,11 +165,11 @@ internal class ClipMedia(
         currentState.update { it.copy(screen = RemoteScreen.PROMPT) }
     }
 
-    fun leave() {
+    fun leave(linked: Boolean) {
         if (currentState.value.screen == RemoteScreen.PROMPT) {
             currentState.update { it.copy(screen = promptFrom) }
         } else {
-            val back = if (currentState.value.screen == RemoteScreen.REPLAY) replayFrom else RemoteScreen.LIVE
+            val back = if (linked && currentState.value.screen == RemoteScreen.REPLAY) replayFrom else RemoteScreen.LIVE
             leaveViewer()
             currentState.update { it.copy(screen = back) }
         }
@@ -417,7 +417,7 @@ internal class ClipMedia(
         if (viewer.instant !== remembered?.second) viewer.instant?.close()
         scope.launch {
             incomingFile.withLock {
-                if (currentState.value.viewing?.ref != ref) withContext(Dispatchers.IO) { copies.releaseTemporary(ref) }
+                if (currentState.value.viewing?.ref != ref) withContext(Dispatchers.IO) { copies.releaseViewer(ref) }
             }
         }
     }

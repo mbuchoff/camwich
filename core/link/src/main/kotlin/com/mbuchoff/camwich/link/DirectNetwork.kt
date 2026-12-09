@@ -15,7 +15,7 @@ import java.net.InetAddress
 import kotlin.coroutines.resume
 
 @SuppressLint("MissingPermission")
-internal class DirectNetwork(context: Context) {
+internal class DirectNetwork(context: Context, private val event: (String) -> Unit) {
     private val wifi = context.getSystemService(WifiManager::class.java)
     private val manager = context.getSystemService(WifiP2pManager::class.java)
     private var channel = openChannel(context)
@@ -30,11 +30,16 @@ internal class DirectNetwork(context: Context) {
         val existing = group()
         if (existing != null && existing.networkName != pair.network) return null
         val config = WifiP2pConfig.Builder().setNetworkName(pair.network).setPassphrase(pair.password).build()
+        val operation = if (pair.host) "Direct host" else "Direct join"
+        event("$operation requested")
         val success = action { ch, cb ->
             if (pair.host) manager.createGroup(ch, config, cb) else manager.connect(ch, config, cb)
         }
-        if (!success) return null
-        return withTimeoutOrNull(7_000) {
+        if (!success) {
+            event("$operation refused")
+            return null
+        }
+        val established = withTimeoutOrNull(7_000) {
             var address = currentAddress(pair)
             while (address == null) {
                 delay(150)
@@ -42,6 +47,8 @@ internal class DirectNetwork(context: Context) {
             }
             address
         }
+        event(if (established == null) "$operation timed out" else "$operation group ready")
+        return established
     }
 
     suspend fun valid(pair: Pairing, address: InetAddress): Boolean = currentAddress(pair) == address
@@ -54,7 +61,7 @@ internal class DirectNetwork(context: Context) {
     }
 
     suspend fun cancelJoin() {
-        action { ch, cb -> manager.cancelConnect(ch, cb) }
+        if (action { ch, cb -> manager.cancelConnect(ch, cb) }) event("Direct join cancellation acknowledged")
     }
 
     suspend fun leave(pair: Pairing?) {

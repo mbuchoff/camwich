@@ -3,6 +3,8 @@ package com.mbuchoff.camwich
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.os.SystemClock
+import com.mbuchoff.camwich.camera.CameraFixtures
 import com.mbuchoff.camwich.pairing.Tap
 import com.mbuchoff.camwich.pairing.Role
 import java.util.Base64
@@ -50,6 +52,30 @@ class DebugControl : BroadcastReceiver() {
                     check(CamwichSession.state.value.nfcReady)
                     CamwichSession.state.value = CamwichSession.state.value.copy(linked = true, role = Role.REMOTE, waitingForTap = false)
                     active.refreshCameraPermission()
+                    "ok"
+                }
+                "test-pattern" -> {
+                    CameraFixtures.pattern = intent.getBooleanExtra("enabled", true)
+                    "ok"
+                }
+                "dump-frame" -> {
+                    val jpeg = checkNotNull(CamwichSession.frame.value)
+                    val file = checkNotNull(context.getExternalFilesDir(null)).resolve("debug-live.jpg")
+                    file.writeBytes(jpeg)
+                    "ok"
+                }
+                "hold-link" -> {
+                    val delay = intent.getIntExtra("seconds", 20).coerceIn(1, 120)
+                    SessionLimits.reconnectAfter = SystemClock.elapsedRealtime() + delay * 1_000L
+                    active.closeConnection()
+                    "ok"
+                }
+                "drop-first-frames" -> {
+                    SessionLimits.skipFrames.set(intent.getIntExtra("count", 5).coerceIn(0, 100))
+                    "ok"
+                }
+                "idle-timeout" -> {
+                    SessionLimits.idleMs = intent.getIntExtra("seconds", 20).coerceIn(1, 600) * 1_000L
                     "ok"
                 }
                 "offline-fixture" -> {

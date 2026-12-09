@@ -1,16 +1,17 @@
 package com.mbuchoff.camwich
 
-import android.content.Context
 import android.os.StatFs
 import com.mbuchoff.camwich.protocol.ClipData
 import java.io.File
 import java.io.RandomAccessFile
 import java.security.MessageDigest
 
-internal class ClipCopies(context: Context) {
-    private val directory = context.cacheDir.resolve("clip-copies").apply { mkdirs() }
-
+internal class ClipCopies(
+    private val directory: File,
+    private val availableBytes: () -> Long = { StatFs(directory.path).availableBytes }
+) {
     init {
+        directory.mkdirs()
         directory.listFiles()?.filter { it.name.startsWith("temporary-") }?.forEach(File::delete)
     }
 
@@ -23,10 +24,11 @@ internal class ClipCopies(context: Context) {
     fun resume(ref: ClipRef): Long = listOf(false, true)
         .firstNotNullOfOrNull { paths(ref, it).second.takeIf(File::isFile) }?.length() ?: 0
 
-    fun releaseTemporary(ref: ClipRef) {
+    fun releaseViewer(ref: ClipRef) {
         val (finished, partial) = paths(ref, temporary = true)
         finished.delete()
         partial.delete()
+        paths(ref, temporary = false).second.delete()
     }
 
     fun append(ref: ClipRef, chunk: ClipData): Progress {
@@ -38,7 +40,7 @@ internal class ClipCopies(context: Context) {
         }
         if (file.isFile) return Progress(file = file)
         require(partial.length() == chunk.offset) { "Copy offset changed" }
-        val free = StatFs(directory.path).availableBytes
+        val free = availableBytes()
         if (chunk.total - chunk.offset > (free - RESERVE).coerceAtLeast(0)) {
             partial.delete()
             return Progress(error = "Not enough space on this phone")

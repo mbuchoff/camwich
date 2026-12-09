@@ -11,7 +11,8 @@ def git(*args):
     return subprocess.check_output(["git", *args])
 
 protected = re.compile(rb"(^|/)(?:\.signing|\.gradle|build)(?:/|$)|(?:^|/)local\.properties$|\.(?:jks|keystore)$|(?:^|/)[^/]*backup[^/]*\.xml$", re.I)
-token = re.compile(rb"\b(?:github_pat_[a-zA-Z0-9_]{20,}|gh[pousr]_[a-zA-Z0-9]{20,})\b|(?i:password|passphrase|storePassword|keyPassword)\s*[:=]\s*['\"]?[a-zA-Z0-9_+./!@#%-]{12,}")
+pat = re.compile(rb"\b(?:github_pat_[a-zA-Z0-9_]{20,}|gh[pousr]_[a-zA-Z0-9]{20,})\b")
+text_secret = re.compile(rb"\b(?:github_pat_[a-zA-Z0-9_]{20,}|gh[pousr]_[a-zA-Z0-9]{20,})\b|(?i:password|passphrase|storePassword|keyPassword)\s*[:=]\s*['\"]?[a-zA-Z0-9_+./!@#%-]{12,}")
 def private_values():
     values = []
     configured = os.environ.get("CAMWICH_SIGNING_DIR")
@@ -33,7 +34,11 @@ def private_values():
 values = private_values()
 
 def has_secret(payload):
-    return token.search(payload) or any(value in payload for value in values)
+    return text_secret.search(payload) or contains_private_value(payload)
+
+
+def contains_private_value(payload):
+    return pat.search(payload) or any(value in payload for value in values)
 
 if len(sys.argv) > 1 and sys.argv[1] == "--text":
     if any(has_secret(Path(path).read_bytes()) for path in sys.argv[2:]):
@@ -52,10 +57,20 @@ else:
                 continue
             span = f"{remote_sha}..{local_sha}" if remote_sha.strip("0") else local_sha
             commits.update(git("rev-list", span).splitlines())
+checked_blobs = set()
 for commit in commits:
     sha = commit.decode("ascii")
-    if any(protected.search(path) for path in git("ls-tree", "-rz", "--name-only", sha).split(b"\0")):
-        sys.exit(f"Commit {sha[:12]} contains a protected path.")
     if has_secret(git("show", "-s", "--format=%B", sha)):
         sys.exit(f"Commit {sha[:12]} contains a possible credential in its message.")
+    for entry in git("ls-tree", "-rz", sha).split(b"\0"):
+        if not entry:
+            continue
+        metadata, path = entry.split(b"\t", 1)
+        _, object_type, oid = metadata.split()
+        if protected.search(path):
+            sys.exit(f"Commit {sha[:12]} contains a protected path.")
+        if object_type == b"blob" and oid not in checked_blobs:
+            if contains_private_value(git("cat-file", "blob", oid.decode("ascii"))):
+                sys.exit(f"Commit {sha[:12]} contains a possible credential in a tracked file.")
+            checked_blobs.add(oid)
 PY

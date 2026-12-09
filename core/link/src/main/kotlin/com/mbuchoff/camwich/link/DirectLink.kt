@@ -26,13 +26,15 @@ class DirectLink(
     context: Context,
     private val scope: CoroutineScope,
     private val identity: Identity,
+    private val canConnect: () -> Boolean,
     private val onWaiting: (Boolean) -> Unit,
     private val hello: () -> Wire.Packet,
     private val onHello: (PeerConnection, Wire.Packet) -> Boolean,
     private val onPacket: suspend (PeerConnection, Wire.Packet) -> Unit,
-    private val onDisconnected: (PeerConnection) -> Unit
+    private val onDisconnected: (PeerConnection) -> Unit,
+    private val event: (String) -> Unit
 ) {
-    private val network = DirectNetwork(context)
+    private val network = DirectNetwork(context, event)
     private val change = Mutex()
     private var current: Pairing? = null
     private var job: Job? = null
@@ -57,10 +59,24 @@ class DirectLink(
             val gen = generation
             attemptStarted = SystemClock.elapsedRealtime()
             job = scope.launch {
+                var unreachableAttempts = 0
                 while (isActive) {
-                    onWaiting(network.wifiEnabled)
-                    val address = if (network.wifiEnabled) network.establish(pair) else null
-                    if (address != null) serve(pair, address, owner, gen)
+                    while (!canConnect()) delay(150)
+                    val enabled = network.wifiEnabled
+                    onWaiting(enabled)
+                    val address = if (enabled) network.establish(pair) else null
+                    if (address != null) {
+                        val reachedSocket = serve(pair, address, owner, gen)
+                        unreachableAttempts = if (reachedSocket) 0 else unreachableAttempts + 1
+                        if (!pair.host && unreachableAttempts >= 2) {
+                            // Android can report the last group after the host has restarted.
+                            event("Dropping a Direct group whose host socket is unreachable")
+                            network.leave(pair)
+                            unreachableAttempts = 0
+                        }
+                    } else {
+                        unreachableAttempts = 0
+                    }
                     if (!pair.host) network.cancelJoin()
                     delay(350)
                 }
@@ -86,16 +102,20 @@ class DirectLink(
         }
     }
 
-    private suspend fun serve(pair: Pairing, address: InetAddress, owner: SocketOwnership, gen: Int) {
+    private suspend fun serve(pair: Pairing, address: InetAddress, owner: SocketOwnership, gen: Int): Boolean {
         val tls = PinnedTls(identity.key, pair.peer.key)
-        if (pair.host) {
+        return if (pair.host) {
             val server = try {
                 withContext(Dispatchers.IO) { owner.track(tls.listen(address, Wire.PORT)) }
             } catch (_: java.io.IOException) {
-                return
+                return false
             }
             try {
                 while (network.valid(pair, address)) {
+                    if (!canConnect()) {
+                        delay(150)
+                        continue
+                    }
                     val socket = try {
                         withContext(Dispatchers.IO) { owner.track(server.accept() as SSLSocket) }
                     } catch (_: SocketTimeoutException) {
@@ -109,6 +129,7 @@ class DirectLink(
             } finally {
                 owner.release(server)
             }
+            true
         } else {
             val raw = owner.track(Socket())
             try {
@@ -118,8 +139,10 @@ class DirectLink(
                 } finally {
                     owner.release(socket)
                 }
+                true
             } catch (_: java.io.IOException) {
                 // The group is usable before the host starts accepting connections.
+                false
             } finally {
                 owner.release(raw)
             }
@@ -131,7 +154,7 @@ class DirectLink(
         try {
             connection.run(
                 hello(),
-                { packet -> withContext(Dispatchers.Main.immediate) { generation == gen && onHello(connection, packet) } },
+                { packet -> withContext(Dispatchers.Main.immediate) { generation == gen && canConnect() && onHello(connection, packet) } },
                 { packet -> withContext(Dispatchers.Main.immediate) { if (generation == gen) onPacket(connection, packet) } }
             )
         } catch (error: CancellationException) {

@@ -12,6 +12,7 @@ import android.opengl.GLES11Ext
 import android.opengl.GLES20
 import android.os.Handler
 import android.os.HandlerThread
+import android.util.Size
 import android.view.Surface
 import androidx.camera.core.CameraEffect
 import androidx.camera.core.SurfaceOutput
@@ -31,6 +32,7 @@ internal class PreviewEffect(
     private val handler = Handler(thread.looper)
     private val executor = Executor { handler.post(it) }
     private var gl: PreviewGl? = null
+    private val frameInput = FrameInput()
     private var closed = false
     private var rotation = 0
     private var lastFrame = 0L
@@ -70,7 +72,7 @@ internal class PreviewEffect(
             val input = SurfaceTexture(texture)
             inputs.add(input)
             input.setDefaultBufferSize(request.resolution.width, request.resolution.height)
-            input.setOnFrameAvailableListener({ consume(renderer, it, texture) }, handler)
+            input.setOnFrameAvailableListener({ consume(renderer, it, texture, request.resolution) }, handler)
             val surface = Surface(input)
             request.provideSurface(surface, executor) {
                 inputs.remove(input)
@@ -102,7 +104,7 @@ internal class PreviewEffect(
         }
     }
 
-    private fun consume(renderer: PreviewGl, input: SurfaceTexture, texture: Int) {
+    private fun consume(renderer: PreviewGl, input: SurfaceTexture, texture: Int, inputSize: Size) {
         if (closed || input !in inputs) return
         runCatching {
             renderer.bindPbuffer()
@@ -111,14 +113,15 @@ internal class PreviewEffect(
             val matrix = FloatArray(16)
             input.getTransformMatrix(original)
             val time = input.timestamp
+            val source = frameInput.texture(renderer, texture, inputSize, time / 1_000)
             var capture = time - lastFrame >= 66_000_000L || lastFrame == 0L
             for ((output, surface) in outputs) {
                 val size = output.size
                 output.updateTransformMatrix(matrix, original)
-                renderer.draw(surface, size.width, size.height, texture, matrix)
+                renderer.draw(surface, size.width, size.height, source, matrix)
                 renderer.publish(surface, time)
                 if (capture) {
-                    frame(time / 1_000, renderer.jpeg(size.width, size.height, texture, matrix, rotation))
+                    frame(time / 1_000, renderer.jpeg(size.width, size.height, source, matrix, rotation))
                     lastFrame = time
                     capture = false
                 }
@@ -138,7 +141,7 @@ internal class PreviewEffect(
             }
             outputs.clear()
             inputs.forEach { it.setOnFrameAvailableListener(null) }
-            gl?.close()
+            gl?.let { renderer -> frameInput.close(renderer); renderer.close() }
             handler.postDelayed({
                 drains.forEach(ImageReader::close)
                 drains.clear()
@@ -148,7 +151,7 @@ internal class PreviewEffect(
     }
 }
 
-private class PreviewGl {
+internal class PreviewGl {
     private val display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
     private val config: EGLConfig
     private val context: android.opengl.EGLContext
