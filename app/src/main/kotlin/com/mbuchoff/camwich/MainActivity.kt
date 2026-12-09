@@ -17,6 +17,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
@@ -28,6 +29,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -36,6 +39,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.colorResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
@@ -88,7 +92,16 @@ class MainActivity : ComponentActivity() {
             val replayState = rememberSaveableStateHolder()
             BackHandler(media.screen != RemoteScreen.LIVE) { CamwichSession.active?.leaveMedia() }
             var forget by remember { mutableStateOf(false) }
-            MaterialTheme {
+            val surface = colorResource(R.color.camwich_surface)
+            val dark = isSystemInDarkTheme()
+            val colors = remember(dark, surface) {
+                if (dark) {
+                    darkColorScheme(background = surface, surface = surface)
+                } else {
+                    lightColorScheme(background = surface, surface = surface)
+                }
+            }
+            MaterialTheme(colorScheme = colors) {
                 Surface(Modifier.fillMaxSize()) {
                     val screen = Modifier.fillMaxSize().safeDrawingPadding().padding(12.dp)
                     if (state.role == Role.REMOTE && media.screen == RemoteScreen.REPLAY && media.viewing != null) {
