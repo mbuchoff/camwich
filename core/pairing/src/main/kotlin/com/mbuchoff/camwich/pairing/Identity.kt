@@ -14,7 +14,7 @@ import java.util.Base64
 
 class Identity private constructor(val phone: Phone, val key: KeyStore.PrivateKeyEntry) {
     companion object {
-        private const val ALIAS = "camwich.identity"
+        private const val ALIAS = "camwich.identity.tls"
 
         @Synchronized
         fun open(context: Context): Identity {
@@ -24,7 +24,8 @@ class Identity private constructor(val phone: Phone, val key: KeyStore.PrivateKe
                     initialize(
                         KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_SIGN or KeyProperties.PURPOSE_VERIFY)
                             .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
-                            .setDigests(KeyProperties.DIGEST_SHA256, KeyProperties.DIGEST_SHA384, KeyProperties.DIGEST_SHA512)
+                            // Conscrypt hashes the TLS transcript before handing it to the EC signer.
+                            .setDigests(KeyProperties.DIGEST_NONE, KeyProperties.DIGEST_SHA256)
                             .build()
                     )
                     generateKeyPair()

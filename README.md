@@ -11,7 +11,7 @@ Install JDK 17 and the Android SDK for API 36. Set `JAVA_HOME` and `ANDROID_HOME
 adb -s SERIAL install -r app/build/outputs/apk/release/app-release.apk
 ```
 
-Both variants use the key in `../.signing/keystore.properties` when present. The properties file takes `storeFile` (relative to its own directory), `storePassword`, `keyAlias`, and `keyPassword`. Otherwise both variants use the building machine's Android debug key. Keep a private backup of the keystore and passwords. Installing an APK with a different signing key requires removing the old app and pairing again.
+Both variants use the key in `../.signing/keystore.properties` when present. Set `CAMWICH_SIGNING_DIR` to that directory when building from a separate Git worktree. The properties file takes `storeFile` (relative to its own directory), `storePassword`, `keyAlias`, and `keyPassword`. Otherwise both variants use the building machine's Android debug key. Keep a private backup of the keystore and passwords. Installing an APK with a different signing key requires removing the old app and pairing again.
 
 Install the repository's history check as a Git hook before pushing.
 

@@ -6,7 +6,9 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-val signingDirectory = rootProject.file("../.signing")
+val signingDirectory = providers.environmentVariable("CAMWICH_SIGNING_DIR")
+    .map(rootProject::file)
+    .getOrElse(rootProject.file("../.signing"))
 val signingFile = signingDirectory.resolve("keystore.properties")
 val signing = Properties()
 if (signingFile.isFile) {

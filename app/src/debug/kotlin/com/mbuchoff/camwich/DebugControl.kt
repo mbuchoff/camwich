@@ -22,7 +22,10 @@ class DebugControl : BroadcastReceiver() {
             val completion = goAsync()
             Thread {
                 val result = runCatching { tlsLoopback(context) }
-                completion.resultData = result.getOrElse { "failed: ${it.javaClass.simpleName}" }
+                completion.resultData = result.getOrElse {
+                    android.util.Log.w("CamwichTlsFixture", "Loopback client failed", it)
+                    "failed: ${it.javaClass.simpleName}"
+                }
                 completion.finish()
             }.start()
             return
@@ -63,7 +66,12 @@ class DebugControl : BroadcastReceiver() {
                     connection.session.protocol
                 }
             }
-            Thread(accepted, "Camwich TLS fixture").start()
+            Thread({
+                accepted.run()
+                runCatching { accepted.get() }.onFailure {
+                    android.util.Log.w("CamwichTlsFixture", "Loopback server failed", it)
+                }
+            }, "Camwich TLS fixture").start()
             Socket().use { raw ->
                 tls.connect(raw, loopback, server.localPort).use { connection ->
                     connection.soTimeout = 3_000
