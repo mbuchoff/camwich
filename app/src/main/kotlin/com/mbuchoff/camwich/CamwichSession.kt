@@ -76,6 +76,7 @@ class CamwichSession : LifecycleService() {
     @Volatile private var connected: PeerConnection? = null
     private var camera: CameraEngine? = null
     private var clips: ClipLibrary? = null
+    private var media: ClipMedia? = null
     private var firstLiveFrame = true
     private var lastStatusAt = 0L
     private var previousStatus: CameraStatus? = null
@@ -139,7 +140,10 @@ class CamwichSession : LifecycleService() {
             return
         }
         identity = local
-        clips = ClipLibrary(this, local.phone.name)
+        val library = ClipLibrary(this, local.phone.name)
+        withContext(Dispatchers.IO) { runCatching { library.recover() } }
+        clips = library
+        media = ClipMedia(this, scope, library, local.phone.id, mediaState)
         pair = store.read()
         direct = DirectLink(this, scope, local, ::waiting, ::hello, ::connected, ::receive, ::disconnected)
         state.update { it.copy(nfcReady = true) }
@@ -298,6 +302,7 @@ class CamwichSession : LifecycleService() {
             !savePair(saved.withRole(role, maxOf(saved.swaps, theirSwaps)))) return false
         connected = connection
         commands.open(connection)
+        media?.attach(connection, saved.peer.id, role == Role.CAMERA)
         firstLiveFrame = true
         tapped = false
         versionMismatch = false
@@ -338,6 +343,14 @@ class CamwichSession : LifecycleService() {
         }
     }
 
+    internal fun openClips() = media?.showClips()
+    internal fun openLatestClip() = media?.showRecent()
+    internal fun selectClip(ref: ClipRef) = media?.select(ref)
+    internal fun nextClips() = media?.nextPage()
+    internal fun thumbnail(ref: ClipRef) = media?.thumbnail(ref)
+    internal fun showPrompt() = media?.showPrompt()
+    internal fun leaveMedia() = media?.leave()
+
     internal fun action(action: String, lens: String? = null, zoom: Float? = null) {
         scope.launch {
             val current = state.value
@@ -349,6 +362,7 @@ class CamwichSession : LifecycleService() {
                 else -> runCommand(command)
             }
             if (result.error != null) state.update { it.copy(error = result.error) }
+            if (action == "stop" && current.role == Role.REMOTE) result.clip?.let { media?.finished(it, play = true) }
         }
     }
 
@@ -397,6 +411,7 @@ class CamwichSession : LifecycleService() {
             it.copy(role = updated.role, lensButtons = emptyList(), cameraReady = false, recording = false,
                 error = null, lastClip = null, needsCamera = false)
         }
+        media?.changeRole(updated.role == Role.CAMERA)
         log.write("roles swapped; role=${updated.role.wire} host=${updated.host}")
         refreshCameraPermission()
         return true
@@ -457,20 +472,32 @@ class CamwichSession : LifecycleService() {
                 if (state.value.role != Role.REMOTE) return
                 val status = packet.json()
                 val error = if (status.isNull("error")) null else status.getString("error")
+                val latest = if (status.isNull("lastClip")) null else status.getString("lastClip")
+                media?.remoteStatus(status.getBoolean("rec"), latest, status.getLong("recMs"))
                 state.update {
                     it.copy(recording = status.getBoolean("rec"), recMs = status.getLong("recMs"),
                         lens = status.getString("lens"), zoom = status.getDouble("zoom").toFloat(),
                         cameraReady = error == null || status.getBoolean("rec"),
-                        error = error, lastClip = if (status.isNull("lastClip")) null else status.getString("lastClip"))
+                        error = error, lastClip = latest)
                 }
             }
             Wire.Type.FRAME -> {
                 if (state.value.role != Role.REMOTE) return
                 val incoming = LiveFrame.decode(packet)
                 frame.value = incoming.jpeg
+                media?.frame(incoming)
                 if (firstLiveFrame) {
                     firstLiveFrame = false
                     log.write("first live frame received")
+                }
+            }
+            Wire.Type.LIST, Wire.Type.CLIPS, Wire.Type.GET, Wire.Type.CLIP_DATA -> scope.launch {
+                try {
+                    media?.receive(connection, packet)
+                } catch (error: IllegalArgumentException) {
+                    connection.close()
+                } catch (error: org.json.JSONException) {
+                    connection.close()
                 }
             }
             else -> Unit
@@ -481,6 +508,7 @@ class CamwichSession : LifecycleService() {
         if (connection !== connected) return
         connected = null
         commands.close(connection)
+        media?.disconnected(connection)
         frame.value = null
         log.write("link lost")
         waiting(wifiAvailable = true)
@@ -532,6 +560,7 @@ class CamwichSession : LifecycleService() {
         active = null
         unregisterReceiver(shutdown)
         connected?.close()
+        media?.close()
         frame.value = null
         releaseWakeLock()
         scope.cancel()
@@ -544,6 +573,7 @@ class CamwichSession : LifecycleService() {
         private const val STOP = "com.mbuchoff.camwich.STOP"
         val state = MutableStateFlow(SessionState())
         val frame = MutableStateFlow<ByteArray?>(null)
+        val mediaState = MutableStateFlow(MediaState())
         val onScreen = MutableStateFlow(false)
         val closeScreen = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
         @Volatile var active: CamwichSession? = null

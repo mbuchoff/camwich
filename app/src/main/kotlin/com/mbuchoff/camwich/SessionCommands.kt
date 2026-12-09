@@ -22,12 +22,14 @@ internal class SessionCommands(
     private val incoming = Mutex()
     private var peer: PeerConnection? = null
     private var id = 0L
+    private var highestReceived = 0L
     private var lastZoom = -100L
 
     fun open(connection: PeerConnection) {
         peer = connection
         answered.clear()
         lastZoom = -100
+        highestReceived = 0
     }
 
     fun close(connection: PeerConnection) {
@@ -83,6 +85,12 @@ internal class SessionCommands(
                     connection.sendControl(it)
                     return@withLock
                 }
+                if (commandId <= highestReceived) {
+                    val expired = JSONObject().put("id", commandId).put("ok", false).put("error", "Command expired")
+                    connection.sendControl(Wire.packet(Wire.Type.ANSWER, expired))
+                    return@withLock
+                }
+                highestReceived = commandId
                 val result = runLocal(body)
                 if (peer !== connection) return@withLock
                 val answer = JSONObject().put("id", commandId).put("ok", result.error == null)

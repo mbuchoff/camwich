@@ -1,0 +1,87 @@
+package com.mbuchoff.camwich
+
+import android.content.Context
+import android.os.StatFs
+import com.mbuchoff.camwich.protocol.ClipData
+import java.io.File
+import java.io.RandomAccessFile
+import java.security.MessageDigest
+
+internal class ClipCopies(context: Context) {
+    private val directory = context.cacheDir.resolve("clip-copies").apply { mkdirs() }
+
+    init {
+        directory.listFiles()?.filter { it.name.startsWith("temporary-") }?.forEach(File::delete)
+    }
+
+    fun cached(ref: ClipRef): File? = paths(ref, temporary = false).first.takeIf(File::isFile)?.apply {
+        setLastModified(System.currentTimeMillis())
+    }
+
+    fun resume(ref: ClipRef): Long = listOf(false, true)
+        .firstNotNullOfOrNull { paths(ref, it).second.takeIf(File::isFile) }?.length() ?: 0
+
+    fun releaseTemporary(ref: ClipRef) {
+        val (finished, partial) = paths(ref, temporary = true)
+        finished.delete()
+        partial.delete()
+    }
+
+    fun append(ref: ClipRef, chunk: ClipData): Progress {
+        val temporary = chunk.total > MAX_BYTES
+        val (file, partial) = paths(ref, temporary)
+        if (chunk.total == 0L) {
+            partial.delete()
+            return Progress(error = "This clip was deleted")
+        }
+        if (file.isFile) return Progress(file = file)
+        require(partial.length() == chunk.offset) { "Copy offset changed" }
+        val free = StatFs(directory.path).availableBytes
+        if (chunk.total - chunk.offset > (free - RESERVE).coerceAtLeast(0)) {
+            partial.delete()
+            return Progress(error = "Not enough space on this phone")
+        }
+        RandomAccessFile(partial, "rw").use { output ->
+            output.seek(chunk.offset)
+            output.write(chunk.data)
+        }
+        val received = chunk.offset + chunk.data.size
+        if (received != chunk.total) return Progress(percent = (received.toDouble() / chunk.total * 100).toInt())
+        check(partial.renameTo(file))
+        file.setLastModified(System.currentTimeMillis())
+        if (!temporary) prune(file)
+        return Progress(file = file)
+    }
+
+    private fun prune(keep: File) {
+        var count = 1
+        var size = keep.length()
+        val other = directory.listFiles().orEmpty()
+            .filter { it != keep && it.name.startsWith("copy-") && it.extension == "mp4" }
+            .sortedByDescending(File::lastModified)
+        for (file in other) {
+            val extra = file.length()
+            if (count >= MAX_CLIPS || extra > MAX_BYTES - size) {
+                file.delete()
+            } else {
+                count++
+                size += extra
+            }
+        }
+    }
+
+    private fun paths(ref: ClipRef, temporary: Boolean): Pair<File, File> {
+        val hash = MessageDigest.getInstance("SHA-256").digest("${ref.phoneId}:${ref.id}".encodeToByteArray())
+            .joinToString("") { "%02x".format(it) }
+        val name = (if (temporary) "temporary-" else "copy-") + hash
+        return directory.resolve("$name.mp4") to directory.resolve("$name.part")
+    }
+
+    data class Progress(val file: File? = null, val percent: Int = 0, val error: String? = null)
+
+    companion object {
+        private const val MAX_BYTES = 2_000_000_000L
+        private const val MAX_CLIPS = 5
+        private const val RESERVE = 64L * 1024 * 1024
+    }
+}

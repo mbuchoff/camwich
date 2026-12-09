@@ -48,7 +48,14 @@ class DebugControl : BroadcastReceiver() {
                     "ok"
                 }
                 "camera-fixture" -> {
+                    check(CamwichSession.state.value.nfcReady)
                     CamwichSession.state.value = CamwichSession.state.value.copy(linked = true, role = Role.CAMERA, waitingForTap = false)
+                    active.refreshCameraPermission()
+                    "ok"
+                }
+                "remote-fixture" -> {
+                    check(CamwichSession.state.value.nfcReady)
+                    CamwichSession.state.value = CamwichSession.state.value.copy(linked = true, role = Role.REMOTE, waitingForTap = false)
                     active.refreshCameraPermission()
                     "ok"
                 }

@@ -10,6 +10,7 @@ import android.os.Bundle
 import android.provider.Settings
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -82,11 +83,18 @@ class MainActivity : ComponentActivity() {
         }
         setContent {
             val state by model.state.collectAsState()
+            val media by CamwichSession.mediaState.collectAsState()
+            BackHandler(media.screen != RemoteScreen.LIVE) { CamwichSession.active?.leaveMedia() }
             var forget by remember { mutableStateOf(false) }
             MaterialTheme {
                 Surface(Modifier.fillMaxSize()) {
-                    if (nearby && state.linked && !state.needsCamera) {
-                        LiveScreen(state, Modifier.fillMaxSize().safeDrawingPadding().padding(12.dp))
+                    val screen = Modifier.fillMaxSize().safeDrawingPadding().padding(12.dp)
+                    if (state.role == Role.REMOTE && media.screen == RemoteScreen.REPLAY && media.viewing != null) {
+                        ReplayScreen(state, media, screen)
+                    } else if (state.role == Role.REMOTE && media.screen == RemoteScreen.CLIPS) {
+                        ClipsScreen(state, media, screen)
+                    } else if (nearby && state.linked && !state.needsCamera) {
+                        LiveScreen(state, media, screen)
                     } else Column(
                         modifier = Modifier.safeDrawingPadding().padding(24.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,

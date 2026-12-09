@@ -39,7 +39,7 @@ import kotlinx.coroutines.withContext
 import java.util.Locale
 
 @Composable
-internal fun LiveScreen(state: SessionState, modifier: Modifier = Modifier) {
+internal fun LiveScreen(state: SessionState, media: MediaState, modifier: Modifier = Modifier) {
     val jpeg by CamwichSession.frame.collectAsState()
     val bitmap by produceState<ImageBitmap?>(null, jpeg) {
         value = jpeg?.let { data ->
@@ -107,6 +107,10 @@ internal fun LiveScreen(state: SessionState, modifier: Modifier = Modifier) {
                 enabled = state.recording || state.cameraReady
             ) { Text(if (state.recording) "STOP" else "REC") }
             AssistChip(onClick = { CamwichSession.active?.action("swap") }, label = { Text("Swap") }, enabled = !state.recording)
+            if (state.role == Role.REMOTE) {
+                AssistChip(onClick = { CamwichSession.active?.openLatestClip() }, label = { Text("Replay") }, enabled = media.recent != null)
+                AssistChip(onClick = { CamwichSession.active?.openClips() }, label = { Text("Clips") })
+            }
         }
     }
 }

@@ -79,7 +79,6 @@ class CameraEngine(
     private var target: ClipLibrary.RecordingTarget? = null
     private var recording: Recording? = null
     private var finishing: CompletableDeferred<Clip?>? = null
-    private var saving: Job? = null
     private var calibration: Job? = null
     private var timer: Job? = null
     private var binding = false
@@ -105,7 +104,6 @@ class CameraEngine(
         if (binding || camera != null || stopped) return
         binding = true
         try {
-            withContext(Dispatchers.IO) { clips.recover() }
             val instance = getProvider()
             if (stopped) return
             provider = instance
@@ -310,7 +308,7 @@ class CameraEngine(
                     VideoRecordEvent.Finalize.ERROR_NONE, VideoRecordEvent.Finalize.ERROR_INSUFFICIENT_STORAGE,
                     VideoRecordEvent.Finalize.ERROR_SOURCE_INACTIVE, VideoRecordEvent.Finalize.ERROR_FILE_SIZE_LIMIT_REACHED
                 )
-                saving = scope.launch {
+                scope.launch {
                     val clip = withContext(Dispatchers.IO) {
                         output?.let { runCatching { clips.finish(it, save, elapsed) }.getOrNull() }
                     }
