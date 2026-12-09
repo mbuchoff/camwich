@@ -1,0 +1,55 @@
+package com.mbuchoff.camwich.pairing
+
+import android.content.Context
+import android.os.Build
+import android.provider.Settings
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import java.security.KeyPairGenerator
+import java.security.KeyStore
+import java.security.MessageDigest
+import java.security.PublicKey
+import java.security.spec.ECGenParameterSpec
+import java.util.Base64
+
+class Identity private constructor(val phone: Phone, val key: KeyStore.PrivateKeyEntry) {
+    companion object {
+        private const val ALIAS = "camwich.identity"
+
+        @Synchronized
+        fun open(context: Context): Identity {
+            val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+            if (!store.containsAlias(ALIAS)) {
+                KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, "AndroidKeyStore").apply {
+                    initialize(
+                        KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_SIGN or KeyProperties.PURPOSE_VERIFY)
+                            .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
+                            .setDigests(KeyProperties.DIGEST_SHA256, KeyProperties.DIGEST_SHA384, KeyProperties.DIGEST_SHA512)
+                            .build()
+                    )
+                    generateKeyPair()
+                }
+            }
+            val key = store.getEntry(ALIAS, null) as KeyStore.PrivateKeyEntry
+            val prefs = context.getSharedPreferences("identity", Context.MODE_PRIVATE)
+            val id = prefs.getString("phone", null) ?: Tap.randomId().also {
+                check(prefs.edit().putString("phone", it).commit())
+            }
+            val name = runCatching { Settings.Global.getString(context.contentResolver, Settings.Global.DEVICE_NAME) }
+                .getOrNull()?.takeIf { it.isNotBlank() } ?: Build.MODEL
+            return Identity(Phone(id, Tap.shortName(name), fingerprint(key.certificate.publicKey)), key)
+        }
+
+        fun fingerprint(key: PublicKey): String = Base64.getUrlEncoder().withoutPadding()
+            .encodeToString(MessageDigest.getInstance("SHA-256").digest(key.encoded))
+    }
+}
+
+class PairStore(context: Context) {
+    private val preferences = context.getSharedPreferences("pair", Context.MODE_PRIVATE)
+
+    fun read(): Pairing? = preferences.getString("record", null)?.let(Pairing::restore)
+
+    fun write(pair: Pairing?): Boolean =
+        preferences.edit().putString("record", pair?.encode()).commit()
+}

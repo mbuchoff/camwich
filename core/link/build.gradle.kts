@@ -17,3 +17,8 @@ dependencies {
     testImplementation(kotlin("test-junit"))
     testImplementation("org.json:json:20240303")
 }
+
+dependencies {
+    implementation(project(":core:pairing"))
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+}

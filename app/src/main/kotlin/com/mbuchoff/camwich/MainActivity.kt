@@ -1,9 +1,11 @@
 package com.mbuchoff.camwich
 
 import android.Manifest.permission
+import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.nfc.NfcAdapter
 import android.os.Bundle
 import android.provider.Settings
 import android.view.WindowManager
@@ -12,18 +14,23 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -31,6 +38,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.lifecycleScope
+import com.mbuchoff.camwich.pairing.PairDuty
 import kotlinx.coroutines.launch
 
 internal class SessionViewModel : ViewModel() {
@@ -43,6 +51,8 @@ class MainActivity : ComponentActivity() {
     private var permissionDialogOpen = false
     private var resumed = false
     private var nearby by mutableStateOf(false)
+    private var duty: PairDuty? = null
+    private var cameraPrompted = false
     private val requestPermissions = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
@@ -50,15 +60,28 @@ class MainActivity : ComponentActivity() {
         if (resumed) updateSession()
     }
 
+    @OptIn(ExperimentalFoundationApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         lifecycleScope.launch {
-            CamwichSession.closeScreen.collect { if (it && !isFinishing) finish() }
+            CamwichSession.closeScreen.collect { if (!isFinishing) finish() }
+        }
+        duty = NfcAdapter.getDefaultAdapter(this)?.let { adapter ->
+            PairDuty(this, adapter, ComponentName(this, PairCard::class.java)) { transceive ->
+                CamwichSession.active?.readTap(transceive)
+            }
+        }
+        lifecycleScope.launch {
+            model.state.collect { state ->
+                updateNfc(state)
+                if (state.needsCamera && resumed) updateSession()
+            }
         }
         setContent {
             val state by model.state.collectAsState()
+            var forget by remember { mutableStateOf(false) }
             MaterialTheme {
                 Surface(Modifier.fillMaxSize()) {
                     Column(
@@ -68,16 +91,37 @@ class MainActivity : ComponentActivity() {
                     ) {
                         Text("Camwich", style = MaterialTheme.typography.headlineLarge)
                         Text(
-                            text = if (nearby) state.headline else "Camwich needs nearby devices",
+                            text = when {
+                                !nearby -> "Camwich needs nearby devices"
+                                state.needsCamera && state.linked -> "Camwich needs the camera and microphone"
+                                else -> state.headline
+                            },
+                            modifier = if (state.canForget) Modifier.combinedClickable(
+                                onClick = {}, onLongClick = { forget = true }, onLongClickLabel = "Forget pairing"
+                            ) else Modifier,
                             style = MaterialTheme.typography.titleLarge,
                             textAlign = TextAlign.Center
                         )
-                        if (!nearby) {
+                        if (!nearby || state.needsCamera && state.linked) {
                             Button(onClick = ::openSettings) { Text("Open settings") }
                         } else if (state.waitingForTap) {
                             Text("Open Camwich on both phones and touch them together.", textAlign = TextAlign.Center)
                         }
                     }
+                }
+                if (forget) {
+                    AlertDialog(
+                        onDismissRequest = { forget = false },
+                        title = { Text("Forget pairing?") },
+                        text = { Text("Tap the phones together again to make a new pair.") },
+                        confirmButton = {
+                            TextButton(onClick = {
+                                forget = false
+                                CamwichSession.active?.forgetPairing()
+                            }) { Text("Forget pairing") }
+                        },
+                        dismissButton = { TextButton(onClick = { forget = false }) { Text("Cancel") } }
+                    )
                 }
             }
         }
@@ -86,13 +130,13 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         resumed = true
-        CamwichSession.closeScreen.value = false
         updateSession()
     }
 
     override fun onPause() {
         resumed = false
         CamwichSession.onScreen.value = false
+        duty?.setMode(PairDuty.Mode.INACTIVE)
         super.onPause()
     }
 
@@ -109,10 +153,33 @@ class MainActivity : ComponentActivity() {
             requestPermissions.launch(firstLaunch.toTypedArray())
             return
         }
+        val current = model.state.value
+        if (current.linked && current.needsCamera && !cameraPrompted) {
+            val missing = listOf(permission.CAMERA, permission.RECORD_AUDIO)
+                .filterNot { has(it) || permissionHistory.getBoolean(it, false) }
+            if (missing.isNotEmpty()) {
+                cameraPrompted = true
+                permissionDialogOpen = true
+                val edit = permissionHistory.edit()
+                missing.forEach { edit.putBoolean(it, true) }
+                edit.apply()
+                requestPermissions.launch(missing.toTypedArray())
+                return
+            }
+        }
         if (nearby) {
             CamwichSession.onScreen.value = true
             startForegroundService(Intent(this, CamwichSession::class.java))
         }
+        updateNfc(current)
+    }
+
+    private fun updateNfc(state: SessionState) {
+        duty?.setMode(when {
+            !resumed || permissionDialogOpen || !nearby || !state.nfcReady -> PairDuty.Mode.INACTIVE
+            state.linked -> PairDuty.Mode.LINKED
+            else -> PairDuty.Mode.PAIR
+        })
     }
 
     private fun has(name: String) = checkSelfPermission(name) == PackageManager.PERMISSION_GRANTED
