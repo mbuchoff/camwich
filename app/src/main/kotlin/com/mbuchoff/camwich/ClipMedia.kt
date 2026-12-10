@@ -49,6 +49,8 @@ internal class ClipMedia(
     private val currentState: MutableStateFlow<MediaState>
 ) {
     private val copies = ClipCopies(context.cacheDir.resolve("clip-copies"))
+    private val download = ClipDownload(copies)
+    private var requestPeer: PeerConnection? = null
     private val spool = InstantReplay(context.cacheDir.resolve("instant"))
     private var connection: PeerConnection? = null
     private var peerId: String? = null
@@ -87,7 +89,7 @@ internal class ClipMedia(
             hadStatus = false
             listing = false
             fetchList(first = true)
-            currentState.value.viewing?.let { resume(it.ref) }
+            scope.launch { incomingFile.withLock { resumeDownload() } }
         }
     }
 
@@ -185,16 +187,23 @@ internal class ClipMedia(
             it.copy(screen = RemoteScreen.REPLAY, viewing = ViewingClip(ref, instant = instant))
         }
         scope.launch {
-            val local = withContext(Dispatchers.IO) {
-                if (ref.phoneId == localId) library.uri(ref.id) else copies.cached(ref)?.let(Uri::fromFile)
-            }
-            if (currentState.value.viewing?.ref != ref) return@launch
-            if (local != null) {
-                setView(ref) { it.copy(full = local) }
-            } else if (ref.phoneId == localId) {
-                setView(ref) { it.copy(error = "This clip was deleted") }
+            if (ref.phoneId == localId) {
+                val uri = withContext(Dispatchers.IO) { library.uri(ref.id) }
+                setView(ref) { if (uri != null) it.copy(full = uri) else it.copy(error = "This clip was deleted") }
             } else {
-                resume(ref)
+                incomingFile.withLock {
+                    val cached = withContext(Dispatchers.IO) { copies.cached(ref) }
+                    if (currentState.value.viewing?.ref != ref || peerId != ref.phoneId) return@withLock
+                    if (cached != null) {
+                        setView(ref) { it.copy(full = Uri.fromFile(cached)) }
+                    } else {
+                        if (download.active != ref) {
+                            withContext(Dispatchers.IO) { download.start(ref) }
+                            requestPeer = null
+                        }
+                        resumeDownload()
+                    }
+                }
             }
         }
     }
@@ -290,20 +299,18 @@ internal class ClipMedia(
         }
     }
 
-    private fun resume(ref: ClipRef) {
+    // Called with incomingFile held, so the resume offset cannot race a write or cleanup.
+    private suspend fun resumeDownload() {
         val link = connection ?: return
-        if (ref.phoneId != peerId || currentState.value.viewing?.full != null) return
-        scope.launch {
-            val from = withContext(Dispatchers.IO) { copies.resume(ref) }
-            if (connection === link && currentState.value.viewing?.ref == ref) {
-                request(link, ref.id, ClipPart.VIDEO, from)
-            }
-        }
+        val ref = download.active ?: return
+        if (camera || ref.phoneId != peerId || requestPeer === link) return
+        val from = withContext(Dispatchers.IO) { copies.resume(ref) }
+        if (connection === link && request(link, ref.id, ClipPart.VIDEO, from)) requestPeer = link
     }
 
-    private fun request(link: PeerConnection?, id: String, part: ClipPart, from: Long) {
+    private fun request(link: PeerConnection?, id: String, part: ClipPart, from: Long): Boolean {
         val json = JSONObject().put("clip", id).put("part", part.wire).put("from", from)
-        link?.sendControl(Wire.packet(Wire.Type.GET, json))
+        return link?.sendControl(Wire.packet(Wire.Type.GET, json)) == true
     }
 
     private fun serve(link: PeerConnection, packet: Wire.Packet) {
@@ -383,13 +390,11 @@ internal class ClipMedia(
             return
         }
         incomingFile.withLock {
-            val viewer = currentState.value.viewing
-            if (connection !== link || viewer?.ref != ref || viewer.full != null) return
-            val progress = withContext(Dispatchers.IO) {
-                runCatching { copies.append(ref, chunk) }.getOrElse {
-                    ClipCopies.Progress(error = "Could not copy this clip")
-                }
-            }
+            if (connection !== link || download.active != ref) return
+            val viewing = currentState.value.viewing?.ref == ref
+            val progress = withContext(Dispatchers.IO) { download.receive(ref, chunk, viewing) }
+            if (download.active == null) requestPeer = null
+            if (progress == null) return
             setView(ref) { current ->
                 current.copy(full = progress.file?.let(Uri::fromFile), percent = progress.percent, error = progress.error)
             }
@@ -417,7 +422,11 @@ internal class ClipMedia(
         if (viewer.instant !== remembered?.second) viewer.instant?.close()
         scope.launch {
             incomingFile.withLock {
-                if (currentState.value.viewing?.ref != ref) withContext(Dispatchers.IO) { copies.releaseViewer(ref) }
+                if (currentState.value.viewing?.ref != ref) {
+                    val activeBefore = download.active
+                    withContext(Dispatchers.IO) { download.leaveViewer(ref) }
+                    if (activeBefore != download.active) requestPeer = null
+                }
             }
         }
     }
@@ -430,6 +439,12 @@ internal class ClipMedia(
 
     private fun resetSelection() {
         leaveViewer()
+        scope.launch {
+            incomingFile.withLock {
+                withContext(Dispatchers.IO) { download.cancel() }
+                requestPeer = null
+            }
+        }
         releaseRemembered()
         spool.close()
         observed = false

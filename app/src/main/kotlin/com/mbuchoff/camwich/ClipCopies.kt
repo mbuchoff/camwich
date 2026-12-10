@@ -28,14 +28,27 @@ internal class ClipCopies(
         val (finished, partial) = paths(ref, temporary = true)
         finished.delete()
         partial.delete()
-        paths(ref, temporary = false).second.delete()
     }
 
+    fun discardPartial(ref: ClipRef) {
+        paths(ref, temporary = false).second.delete()
+        paths(ref, temporary = true).second.delete()
+    }
+
+    fun prepare(ref: ClipRef) {
+        val expected = paths(ref, temporary = false).second
+        directory.listFiles()?.filter {
+            it.name.startsWith("copy-") && it.extension == "part" && it != expected
+        }?.forEach(File::delete)
+    }
+
+    fun isTemporary(total: Long) = total > MAX_BYTES
+
     fun append(ref: ClipRef, chunk: ClipData): Progress {
-        val temporary = chunk.total > MAX_BYTES
+        val temporary = isTemporary(chunk.total)
         val (file, partial) = paths(ref, temporary)
         if (chunk.total == 0L) {
-            partial.delete()
+            discardPartial(ref)
             return Progress(error = "This clip was deleted")
         }
         if (file.isFile) return Progress(file = file)
