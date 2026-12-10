@@ -1,0 +1,3 @@
+# The real app is a fresh build; the prototype is a reference, not a base
+
+The prototype proved the product in one 1,300-line activity with no tests and many deliberate shortcuts. The real app is a fresh build on `main` (Kotlin, Jetpack Compose, ViewModels, Gradle modules `app`, `core:pairing`, `core:link`, `core:camera`, `core:protocol`) that ports only the pieces verified on real phones (NFC reader/listen duty cycle, lens calibration; for picture orientation only the checks, since a GPU effect replaces the prototype's TextureView maths), each with unit tests. The prototype branch stays local and is never pushed; the real build cannot pair with it (different NFC app id).

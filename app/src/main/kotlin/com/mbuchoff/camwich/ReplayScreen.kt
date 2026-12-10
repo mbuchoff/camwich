@@ -1,0 +1,321 @@
+package com.mbuchoff.camwich
+
+import android.content.Context
+import android.graphics.BitmapFactory
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.media.MediaMetadataRetriever
+import android.os.SystemClock
+import android.view.TextureView
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackParameters
+import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
+import androidx.media3.exoplayer.ExoPlayer
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.Locale
+
+@Composable
+internal fun ReplayScreen(session: SessionState, media: MediaState, modifier: Modifier) {
+    val viewing = media.viewing ?: return
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        MediaHeader("Replay", session, media)
+        key(viewing.ref) {
+            if (viewing.full == null && viewing.instant == null) {
+                Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                    Text(
+                        viewing.error ?: if (session.linked) "Loading full replay… ${viewing.percent}%"
+                        else if (viewing.percent > 0) "Loading full replay… ${viewing.percent}%"
+                        else "Available when reconnected"
+                    )
+                }
+            } else {
+                ReplayPlayer(viewing, Modifier.weight(1f))
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReplayPlayer(viewing: ViewingClip, modifier: Modifier) {
+    val context = LocalContext.current
+    val uri = viewing.full
+    val instant = viewing.instant
+    val fullTimes by produceState<LongArray?>(null, uri) {
+        value = uri?.let { file ->
+            withContext(Dispatchers.IO) { runCatching { presentationTimes(context, file) }.getOrNull() }
+        }
+    }
+    val instantTimes = remember(instant) { instant?.pictures?.map { it.timeUs }?.toLongArray() }
+    val positions = fullTimes ?: instantTimes ?: LongArray(0)
+    var play by rememberSaveable { mutableStateOf(true) }
+    var speaker by rememberSaveable { mutableStateOf(false) }
+    var speed by rememberSaveable { mutableFloatStateOf(1f) }
+    var timeUs by rememberSaveable { mutableLongStateOf(0L) }
+    var zoom by rememberSaveable { mutableFloatStateOf(1f) }
+    var x by rememberSaveable { mutableFloatStateOf(0f) }
+    var y by rememberSaveable { mutableFloatStateOf(0f) }
+    var ratio by remember { mutableFloatStateOf(16f / 9f) }
+    val player = remember(uri) { uri?.let { ExoPlayer.Builder(context).build() } }
+    DisposableEffect(player, uri) {
+        val listener = object : Player.Listener {
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                if (videoSize.height > 0) ratio = videoSize.width * videoSize.pixelWidthHeightRatio / videoSize.height
+            }
+        }
+        player?.addListener(listener)
+        if (player != null && uri != null) {
+            player.setMediaItem(MediaItem.fromUri(uri), timeUs / 1_000)
+            player.prepare()
+        }
+        onDispose {
+            player?.removeListener(listener)
+            player?.release()
+        }
+    }
+
+    val frameIndex = indexAt(positions, timeUs)
+    val image by produceState<ImageBitmap?>(null, uri, instant, frameIndex, if (uri == null) false else play) {
+        value = if (frameIndex < 0 || (uri != null && play)) null else withContext(Dispatchers.IO) {
+            runCatching {
+                if (uri != null) {
+                    MediaMetadataRetriever().use { retriever ->
+                        retriever.setDataSource(context, uri)
+                        retriever.getFrameAtIndex(frameIndex)?.asImageBitmap()
+                    }
+                } else {
+                    instant?.jpeg(frameIndex)?.let { BitmapFactory.decodeByteArray(it, 0, it.size)?.asImageBitmap() }
+                }
+            }.getOrNull()
+        }
+    }
+
+    LaunchedEffect(uri, player, play, speed, speaker) {
+        if (player != null) {
+            player.pause()
+            player.seekTo(timeUs / 1_000)
+            player.playbackParameters = PlaybackParameters(speed)
+            player.volume = if (play && speaker && speed == 1f) 1f else 0f
+            if (play) {
+                player.play()
+                while (isActive) {
+                    if (player.playbackState == Player.STATE_ENDED) {
+                        play = false
+                        break
+                    }
+                    if (player.playbackState == Player.STATE_READY) timeUs = player.currentPosition * 1_000
+                    delay(20)
+                }
+            }
+        } else if (play && positions.isNotEmpty()) {
+            val origin = SystemClock.elapsedRealtimeNanos()
+            val starting = timeUs
+            val end = positions.last()
+            while (timeUs < end) {
+                val elapsed = (SystemClock.elapsedRealtimeNanos() - origin) / 1_000
+                timeUs = minOf(end, starting + (elapsed * speed).toLong())
+                delay(16)
+            }
+            play = false
+        }
+    }
+
+    val maxTime = positions.lastOrNull() ?: 0L
+    val seek: (Long) -> Unit = { target ->
+        timeUs = target.coerceIn(0, maxTime)
+        player?.seekTo(timeUs / 1_000)
+    }
+    val step: (Int) -> Unit = { direction ->
+        play = false
+        if (positions.isNotEmpty()) {
+            val target = (indexAt(positions, timeUs) + direction).coerceIn(positions.indices)
+            seek(positions[target])
+        }
+    }
+
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Box(
+            Modifier.fillMaxWidth().weight(1f).clipToBounds().background(Color.Black)
+                .pointerInput(viewing.ref) {
+                    detectTransformGestures { center, pan, scale, _ ->
+                        val next = (zoom * scale).coerceIn(1f, 6f)
+                        val factor = next / zoom
+                        val boundsX = size.width * (next - 1) / 2
+                        val boundsY = size.height * (next - 1) / 2
+                        x = (x + pan.x + (center.x - size.width / 2f - x) * (1 - factor)).coerceIn(-boundsX, boundsX)
+                        y = (y + pan.y + (center.y - size.height / 2f - y) * (1 - factor)).coerceIn(-boundsY, boundsY)
+                        zoom = next
+                    }
+                }
+                .pointerInput(viewing.ref) {
+                    detectTapGestures(onDoubleTap = { zoom = 1f; x = 0f; y = 0f })
+                },
+            contentAlignment = Alignment.Center
+        ) {
+            val picture = image
+            val transform = Modifier.graphicsLayer {
+                scaleX = zoom
+                scaleY = zoom
+                translationX = x
+                translationY = y
+            }
+            if (player != null) {
+                key(player) {
+                    AndroidView(
+                        factory = { TextureView(it).also(player::setVideoTextureView) },
+                        modifier = Modifier.aspectRatio(ratio).then(transform)
+                    )
+                }
+            }
+            if (picture != null) {
+                Image(
+                    picture, "Replay frame", Modifier.aspectRatio(picture.width.toFloat() / picture.height).then(transform),
+                    contentScale = ContentScale.Fit
+                )
+            }
+            if (uri == null && instant != null) {
+                Text(
+                    "Instant replay · ${viewing.percent}%",
+                    modifier = Modifier.align(Alignment.TopStart).padding(8.dp).background(Color.Black).padding(6.dp),
+                    color = Color.White
+                )
+            }
+        }
+        viewing.error?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
+        if (maxTime > 0) {
+            Slider(value = timeUs.coerceAtMost(maxTime).toFloat() / maxTime, onValueChange = { seek((it * maxTime).toLong()) })
+        }
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            StepButton("Previous frame") { count -> step(-count) }
+            Button(onClick = {
+                if (!play && maxTime > 0 && timeUs >= maxTime) seek(0L)
+                play = !play
+            }) { Text(if (play) "Pause" else "Play") }
+            StepButton("Next frame") { count -> step(count) }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+            for (rate in listOf(0.25f, 0.5f, 1f)) {
+                FilterChip(
+                    selected = speed == rate, onClick = { speed = rate },
+                    label = { Text(String.format(Locale.ROOT, "%s×", if (rate == 1f) "1" else rate.toString())) }
+                )
+            }
+            FilterChip(
+                selected = speaker, onClick = { speaker = !speaker },
+                enabled = uri != null && speed == 1f,
+                label = { Text(if (speaker) "Sound on" else "Sound off") }
+            )
+            Text(recordingTime(timeUs / 1_000))
+        }
+    }
+}
+
+@Composable
+private fun StepButton(label: String, step: (Int) -> Unit) {
+    val current by rememberUpdatedState(step)
+    Surface(
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        shape = MaterialTheme.shapes.small,
+        modifier = Modifier.semantics {
+            role = Role.Button
+            onClick(label) { current(1); true }
+        }.pointerInput(Unit) {
+            coroutineScope {
+                detectTapGestures(onPress = {
+                    val repeat = launch(start = CoroutineStart.UNDISPATCHED) {
+                        repeatReplaySteps(SystemClock::uptimeMillis, { delay(it) }) { count -> current(count) }
+                    }
+                    try {
+                        tryAwaitRelease()
+                    } finally {
+                        repeat.cancel()
+                    }
+                })
+            }
+        }
+    ) {
+        Text(label, Modifier.padding(horizontal = 12.dp, vertical = 10.dp))
+    }
+}
+
+private fun indexAt(positions: LongArray, timeUs: Long): Int {
+    if (positions.isEmpty()) return -1
+    val result = positions.binarySearch(timeUs)
+    return if (result >= 0) result else (-result - 2).coerceAtLeast(0)
+}
+
+private fun presentationTimes(context: Context, uri: android.net.Uri): LongArray {
+    val extractor = MediaExtractor()
+    try {
+        extractor.setDataSource(context, uri, null)
+        val track = (0 until extractor.trackCount).firstOrNull { index ->
+            extractor.getTrackFormat(index).getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true
+        } ?: return LongArray(0)
+        extractor.selectTrack(track)
+        val times = ArrayList<Long>()
+        while (extractor.sampleTime >= 0) {
+            times.add(extractor.sampleTime)
+            if (!extractor.advance()) break
+        }
+        val first = times.minOrNull() ?: return LongArray(0)
+        return times.map { it - first }.sorted().toLongArray()
+    } finally {
+        extractor.release()
+    }
+}

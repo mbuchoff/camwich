@@ -1,0 +1,30 @@
+# Camwich
+
+Camwich is a two-phone Android camera and remote for Android 15 and later. A linked session keeps running when either screen locks. To end a session, swipe Camwich away in Recents or use **Stop** in its notification.
+
+## Build and install
+
+Install JDK 17 and the Android SDK for API 36. Set `JAVA_HOME` and `ANDROID_HOME` to those installations.
+
+```sh
+./gradlew test assembleDebug assembleRelease
+adb -s SERIAL install -r app/build/outputs/apk/release/app-release.apk
+```
+
+Both variants use the key in `../.signing/keystore.properties` when present. Set `CAMWICH_SIGNING_DIR` to that directory when building from a separate Git worktree. The properties file takes `storeFile` (relative to its own directory), `storePassword`, `keyAlias`, and `keyPassword`. Otherwise both variants use the building machine's Android debug key. Keep a private backup of the keystore and passwords. Installing an APK with a different signing key requires removing the old app and pairing again.
+
+Install the repository's history check as a Git hook before pushing.
+
+```sh
+ln -s ../../tools/prepush-check.sh .git/hooks/pre-push
+```
+
+## Use two phones
+
+Open Camwich on both phones, allow nearby devices, then touch the phones together. The phone that reads the tap becomes the remote. The camera phone asks for camera and microphone access once the two phones link. The same two phones reconnect automatically. **Swap** changes which phone records without changing the Wi‑Fi Direct host. You can start or stop recording from either phone while linked.
+
+Videos are saved on the camera phone in **Movies/Camwich**. Manage them in Photos or Files. Camwich can list clips it owns. After a reinstall, older clips may still appear in Photos even though Camwich no longer owns them. The remote keeps recent copies in its cache and uses a temporary copy for a clip too large to cache. When a recording is interrupted by a killed process, Camwich removes the unfinished item the next time it opens.
+
+Replay opens when a routine ends while the remote is showing Live. In Replay or Clips, use **Replay** to switch to the newest clip. Step forward or backward one frame or hold a frame control to repeat. Pinch and pan to inspect the image, then double-tap to reset. Sound is available at 1× after the full clip arrives.
+
+For development, `tools/tap-relay.py READER_SERIAL CARD_SERIAL` relays the app's NFC exchange between two foreground debug builds. Set `ADB` if adb is outside your path. The tool reports whether the reply carried credentials without printing their values.
