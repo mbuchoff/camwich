@@ -2,6 +2,7 @@ package com.mbuchoff.camwich.pairing
 
 import com.mbuchoff.camwich.protocol.Wire
 import org.json.JSONObject
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Locale
 
@@ -37,6 +38,19 @@ class Pairing(
     val swaps: Long = 0
 ) {
     fun withRole(role: Role, swaps: Long) = Pairing(id, peer, network, password, host, role, swaps)
+
+    /** Shared on both phones. Credentials and display names are excluded. */
+    fun diagnosticFingerprint(local: Phone): String {
+        val owner = if (host) local else peer
+        val joiner = if (host) peer else local
+        val fields = listOf(id, network, owner.id, owner.key, joiner.id, joiner.key)
+        val digest = MessageDigest.getInstance("SHA-256")
+        fields.forEach { field ->
+            digest.update(field.encodeToByteArray())
+            digest.update(0)
+        }
+        return digest.digest().take(8).joinToString("") { "%02x".format(Locale.ROOT, it) }
+    }
 
     fun encode(): String = JSONObject()
         .put("pair", id)

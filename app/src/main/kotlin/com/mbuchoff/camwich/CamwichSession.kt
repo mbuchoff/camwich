@@ -158,6 +158,7 @@ class CamwichSession : LifecycleService() {
         )
         state.update { it.copy(nfcReady = true) }
         log.write("session started")
+        log.write("session clock wallMs=${System.currentTimeMillis()}")
         if (pair != null) {
             holdWakeLock()
             direct?.usePair(pair)

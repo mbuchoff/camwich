@@ -19,31 +19,48 @@ internal class DirectNetwork(context: Context, private val event: (String) -> Un
     private val wifi = context.getSystemService(WifiManager::class.java)
     private val manager = context.getSystemService(WifiP2pManager::class.java)
     private var channel = openChannel(context)
+    private var lastState: String? = null
 
     val wifiEnabled get() = wifi?.isWifiEnabled == true
 
     private fun openChannel(context: Context): WifiP2pManager.Channel? =
-        manager?.initialize(context, context.mainLooper) { channel = openChannel(context) }
+        manager?.initialize(context, context.mainLooper) {
+            event("Direct manager channel disconnected")
+            channel = openChannel(context)
+        }
 
     suspend fun establish(pair: Pairing): InetAddress? {
-        currentAddress(pair)?.let { return it }
-        val existing = group()
-        if (existing != null && existing.networkName != pair.network) return null
-        val config = WifiP2pConfig.Builder().setNetworkName(pair.network).setPassphrase(pair.password).build()
         val operation = if (pair.host) "Direct host" else "Direct join"
+        val initial = observe(pair, operation)
+        initial.address?.let { return it }
+        if (initial.group == Group.OTHER) return null
+        if (initial.group == Group.MATCHING) {
+            // Android can publish the group before its connection information is ready.
+            // A second createGroup/connect call would compete with that group.
+            delay(150)
+            val settled = observe(pair, operation)
+            settled.address?.let { return it }
+            if (settled.group == Group.OTHER) return null
+        }
+
+        val config = WifiP2pConfig.Builder().setNetworkName(pair.network).setPassphrase(pair.password).build()
         event("$operation requested")
-        val success = action { ch, cb ->
+        val success = action(operation) { ch, cb ->
             if (pair.host) manager.createGroup(ch, config, cb) else manager.connect(ch, config, cb)
         }
         if (!success) {
             event("$operation refused")
             return null
         }
+        return awaitAddress(pair, operation)
+    }
+
+    private suspend fun awaitAddress(pair: Pairing, operation: String): InetAddress? {
         val established = withTimeoutOrNull(7_000) {
-            var address = currentAddress(pair)
+            var address = observe(pair, operation).address
             while (address == null) {
                 delay(150)
-                address = currentAddress(pair)
+                address = observe(pair, operation).address
             }
             address
         }
@@ -51,29 +68,60 @@ internal class DirectNetwork(context: Context, private val event: (String) -> Un
         return established
     }
 
-    suspend fun valid(pair: Pairing, address: InetAddress): Boolean = currentAddress(pair) == address
+    suspend fun valid(pair: Pairing, address: InetAddress): Boolean = observe(pair, "Direct host").address == address
 
-    private suspend fun currentAddress(pair: Pairing): InetAddress? {
-        val network = group() ?: return null
-        if (network.networkName != pair.network || network.isGroupOwner != pair.host) return null
-        val info = info() ?: return null
-        return info.groupOwnerAddress.takeIf { info.groupFormed && info.isGroupOwner == pair.host }
+    private suspend fun observe(pair: Pairing, operation: String): Observation {
+        val result = group()
+        val network = result?.value
+        val group = when {
+            result == null -> Group.UNAVAILABLE
+            network == null -> Group.ABSENT
+            network.networkName == pair.network -> Group.MATCHING
+            else -> Group.OTHER
+        }
+        val connection = if (group == Group.MATCHING) info() else null
+        val address = connection?.groupOwnerAddress?.takeIf {
+            connection.groupFormed && connection.isGroupOwner == pair.host && network?.isGroupOwner == pair.host
+        }
+        val state = buildString {
+            append("$operation state group=${group.name.lowercase()}")
+            if (network != null) {
+                val clients = network.clientList
+                append(" owner=${network.isGroupOwner} ownerStatus=${network.owner?.status}")
+                append(" clients=${clients.size} clientStatuses=${clients.map { it.status }.sorted()}")
+            }
+            if (group == Group.MATCHING) {
+                if (connection == null) {
+                    append(" info=unavailable")
+                } else {
+                    append(" formed=${connection.groupFormed} infoOwner=${connection.isGroupOwner}")
+                    append(" addressPresent=${connection.groupOwnerAddress != null}")
+                }
+            }
+        }
+        if (state != lastState) {
+            event(state)
+            lastState = state
+        }
+        return Observation(group, address)
     }
 
     suspend fun cancelJoin() {
-        if (action { ch, cb -> manager.cancelConnect(ch, cb) }) event("Direct join cancellation acknowledged")
-    }
-
-    suspend fun leave(pair: Pairing?) {
-        if (pair != null && group()?.networkName == pair.network) {
-            action { ch, cb -> manager.removeGroup(ch, cb) }
+        if (action("Direct join cancellation") { ch, cb -> manager.cancelConnect(ch, cb) }) {
+            event("Direct join cancellation acknowledged")
         }
     }
 
-    private suspend fun group(): WifiP2pGroup? = withTimeoutOrNull(1_000) {
+    suspend fun leave(pair: Pairing?) {
+        if (pair != null && group()?.value?.networkName == pair.network) {
+            action("Direct group removal") { ch, cb -> manager.removeGroup(ch, cb) }
+        }
+    }
+
+    private suspend fun group(): GroupReply? = withTimeoutOrNull(1_000) {
         val ch = channel ?: return@withTimeoutOrNull null
         suspendCancellableCoroutine { continuation ->
-            manager.requestGroupInfo(ch) { continuation.resume(it) }
+            manager.requestGroupInfo(ch) { continuation.resume(GroupReply(it)) }
         }
     }
 
@@ -85,14 +133,35 @@ internal class DirectNetwork(context: Context, private val event: (String) -> Un
     }
 
     private suspend fun action(
+        operation: String,
         call: (WifiP2pManager.Channel, WifiP2pManager.ActionListener) -> Unit
-    ): Boolean = withTimeoutOrNull(1_500) {
-        val ch = channel ?: return@withTimeoutOrNull false
-        suspendCancellableCoroutine { continuation ->
-            call(ch, object : WifiP2pManager.ActionListener {
-                override fun onSuccess() = continuation.resume(true)
-                override fun onFailure(reason: Int) = continuation.resume(false)
-            })
+    ): Boolean {
+        val ch = channel
+        if (ch == null) {
+            event("$operation callback channel unavailable")
+            return false
         }
-    } ?: false
+        val outcome = withTimeoutOrNull(1_500) {
+            suspendCancellableCoroutine { continuation ->
+                call(ch, object : WifiP2pManager.ActionListener {
+                    override fun onSuccess() = continuation.resume(ActionResult())
+                    override fun onFailure(reason: Int) = continuation.resume(ActionResult(reason))
+                })
+            }
+        }
+        if (outcome == null) {
+            event("$operation callback timed out")
+            return false
+        }
+        outcome.failure?.let {
+            event("$operation callback failure reason=$it")
+            return false
+        }
+        return true
+    }
+
+    private enum class Group { UNAVAILABLE, ABSENT, MATCHING, OTHER }
+    private data class Observation(val group: Group, val address: InetAddress?)
+    private class GroupReply(val value: WifiP2pGroup?)
+    private class ActionResult(val failure: Int? = null)
 }

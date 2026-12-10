@@ -54,6 +54,8 @@ class DirectLink(
         if (!sameNetwork) network.leave(previous)
         current = pair
         if (pair != null) {
+            val fingerprint = pair.diagnosticFingerprint(identity.phone)
+            event("Direct pair fingerprint=$fingerprint host=${pair.host} source=${if (tapped) "tap" else "saved"}")
             val owner = SocketOwnership()
             sockets = owner
             val gen = generation
