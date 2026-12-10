@@ -58,6 +58,7 @@ import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.exoplayer.ExoPlayer
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -241,12 +242,12 @@ private fun ReplayPlayer(viewing: ViewingClip, modifier: Modifier) {
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            StepButton("Previous frame") { step(-1) }
+            StepButton("Previous frame") { count -> step(-count) }
             Button(onClick = {
                 if (!play && maxTime > 0 && timeUs >= maxTime) seek(0L)
                 play = !play
             }) { Text(if (play) "Pause" else "Play") }
-            StepButton("Next frame") { step(1) }
+            StepButton("Next frame") { count -> step(count) }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
             for (rate in listOf(0.25f, 0.5f, 1f)) {
@@ -266,24 +267,19 @@ private fun ReplayPlayer(viewing: ViewingClip, modifier: Modifier) {
 }
 
 @Composable
-private fun StepButton(label: String, step: () -> Unit) {
+private fun StepButton(label: String, step: (Int) -> Unit) {
     val current by rememberUpdatedState(step)
     Surface(
         color = MaterialTheme.colorScheme.secondaryContainer,
         shape = MaterialTheme.shapes.small,
         modifier = Modifier.semantics {
             role = Role.Button
-            onClick(label) { current(); true }
+            onClick(label) { current(1); true }
         }.pointerInput(Unit) {
             coroutineScope {
                 detectTapGestures(onPress = {
-                    current()
-                    val repeat = launch {
-                        delay(300)
-                        while (isActive) {
-                            current()
-                            delay(100)
-                        }
+                    val repeat = launch(start = CoroutineStart.UNDISPATCHED) {
+                        repeatReplaySteps(SystemClock::uptimeMillis, { delay(it) }) { count -> current(count) }
                     }
                     try {
                         tryAwaitRelease()
