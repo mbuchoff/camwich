@@ -56,14 +56,10 @@ internal class DirectNetwork(context: Context, private val event: (String) -> Un
     }
 
     private suspend fun awaitAddress(pair: Pairing, operation: String): InetAddress? {
-        val established = withTimeoutOrNull(7_000) {
-            var address = observe(pair, operation).address
-            while (address == null) {
-                delay(150)
-                address = observe(pair, operation).address
-            }
-            address
-        }
+        val established = awaitDirectGroupAddress(
+            onSettling = { event("$operation waiting for the matching group's owner address") },
+            observe = { observe(pair, operation).progress }
+        )
         event(if (established == null) "$operation timed out" else "$operation group ready")
         return established
     }
@@ -103,7 +99,8 @@ internal class DirectNetwork(context: Context, private val event: (String) -> Un
             event(state)
             lastState = state
         }
-        return Observation(group, address)
+        val matchingJoiner = !pair.host && group == Group.MATCHING && network?.isGroupOwner == false
+        return Observation(group, DirectGroupProgress(address, matchingJoiner))
     }
 
     suspend fun cancelJoin() {
@@ -161,7 +158,9 @@ internal class DirectNetwork(context: Context, private val event: (String) -> Un
     }
 
     private enum class Group { UNAVAILABLE, ABSENT, MATCHING, OTHER }
-    private data class Observation(val group: Group, val address: InetAddress?)
+    private data class Observation(val group: Group, val progress: DirectGroupProgress) {
+        val address get() = progress.address
+    }
     private class GroupReply(val value: WifiP2pGroup?)
     private class ActionResult(val failure: Int? = null)
 }

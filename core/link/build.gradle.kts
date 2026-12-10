@@ -16,6 +16,7 @@ dependencies {
     implementation(project(":core:protocol"))
     testImplementation(kotlin("test-junit"))
     testImplementation("org.json:json:20240303")
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.8.1")
 }
 
 dependencies {
