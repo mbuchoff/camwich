@@ -98,8 +98,7 @@ private fun ReplayPlayer(viewing: ViewingClip, modifier: Modifier) {
             withContext(Dispatchers.IO) { runCatching { presentationTimes(context, file) }.getOrNull() }
         }
     }
-    val instantTimes = remember(instant) { instant?.pictures?.map { it.timeUs }?.toLongArray() }
-    val positions = fullTimes ?: instantTimes ?: LongArray(0)
+    val instantTimes = remember(instant) { instant?.pictures.orEmpty().map { it.timeUs }.toLongArray() }
     var play by rememberSaveable { mutableStateOf(true) }
     var speaker by rememberSaveable { mutableStateOf(false) }
     var speed by rememberSaveable { mutableFloatStateOf(1f) }
@@ -108,11 +107,19 @@ private fun ReplayPlayer(viewing: ViewingClip, modifier: Modifier) {
     var x by rememberSaveable { mutableFloatStateOf(0f) }
     var y by rememberSaveable { mutableFloatStateOf(0f) }
     var ratio by remember { mutableFloatStateOf(16f / 9f) }
+    var instantSeek by remember { mutableLongStateOf(0L) }
     val player = remember(uri) { uri?.let { ExoPlayer.Builder(context).build() } }
+    var showingFull by remember(player) { mutableStateOf(instant == null) }
+    var renderedVideo by remember(player) { mutableStateOf(false) }
+
     DisposableEffect(player, uri) {
         val listener = object : Player.Listener {
             override fun onVideoSizeChanged(videoSize: VideoSize) {
                 if (videoSize.height > 0) ratio = videoSize.width * videoSize.pixelWidthHeightRatio / videoSize.height
+            }
+
+            override fun onRenderedFirstFrame() {
+                renderedVideo = true
             }
         }
         player?.addListener(listener)
@@ -126,60 +133,106 @@ private fun ReplayPlayer(viewing: ViewingClip, modifier: Modifier) {
         }
     }
 
-    val frameIndex = indexAt(positions, timeUs)
-    val image by produceState<ImageBitmap?>(null, uri, instant, frameIndex, if (uri == null) false else play) {
-        value = if (frameIndex < 0 || (uri != null && play)) null else withContext(Dispatchers.IO) {
-            runCatching {
-                if (uri != null) {
+    val instantIndex = if (showingFull) -1 else indexAt(instantTimes, timeUs)
+    val instantImage by produceState<ImageBitmap?>(null, instant, instantIndex) {
+        if (instant != null && instantIndex >= 0) {
+            value = withContext(Dispatchers.IO) {
+                runCatching {
+                    val jpeg = instant.jpeg(instantIndex)
+                    BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)?.asImageBitmap()
+                }.getOrNull()
+            }
+        } else {
+            value = null
+        }
+    }
+    val stillIndex = if (play) -1 else fullTimes?.let { indexAt(it, timeUs) } ?: -1
+    val fullStill by produceState<ReplayStill?>(null, uri, stillIndex) {
+        if (uri != null && stillIndex >= 0) {
+            value = withContext(Dispatchers.IO) {
+                runCatching {
                     MediaMetadataRetriever().use { retriever ->
                         retriever.setDataSource(context, uri)
-                        retriever.getFrameAtIndex(frameIndex)?.asImageBitmap()
+                        retriever.getFrameAtIndex(stillIndex)?.asImageBitmap()?.let { ReplayStill(stillIndex, it) }
                     }
-                } else {
-                    instant?.jpeg(frameIndex)?.let { BitmapFactory.decodeByteArray(it, 0, it.size)?.asImageBitmap() }
-                }
-            }.getOrNull()
+                }.getOrNull()
+            }
+        } else {
+            value = null
         }
     }
 
-    LaunchedEffect(uri, player, play, speed, speaker) {
-        if (player != null) {
-            player.pause()
-            player.seekTo(timeUs / 1_000)
-            player.playbackParameters = PlaybackParameters(speed)
-            player.volume = if (play && speaker && speed == 1f) 1f else 0f
-            if (play) {
-                player.play()
-                while (isActive) {
-                    if (player.playbackState == Player.STATE_ENDED) {
-                        play = false
-                        break
-                    }
-                    if (player.playbackState == Player.STATE_READY) timeUs = player.currentPosition * 1_000
-                    delay(20)
-                }
-            }
-        } else if (play && positions.isNotEmpty()) {
+    LaunchedEffect(player, play, fullStill, stillIndex) {
+        val times = fullTimes ?: return@LaunchedEffect
+        if (!showingFull && !play && fullStill?.index == indexAt(times, timeUs)) {
+            player?.seekTo(timeUs / 1_000)
+            showingFull = true
+        }
+    }
+
+    LaunchedEffect(instant, showingFull, play, speed, instantSeek) {
+        if (!showingFull && play && instantTimes.isNotEmpty()) {
             val origin = SystemClock.elapsedRealtimeNanos()
             val starting = timeUs
-            val end = positions.last()
-            while (timeUs < end) {
+            val end = instantTimes.last()
+            while (!showingFull && timeUs < end) {
                 val elapsed = (SystemClock.elapsedRealtimeNanos() - origin) / 1_000
                 timeUs = minOf(end, starting + (elapsed * speed).toLong())
                 delay(16)
             }
-            play = false
+            if (!showingFull) play = false
         }
     }
 
-    val maxTime = positions.lastOrNull() ?: 0L
+    LaunchedEffect(player, play, speed, speaker, instantSeek) {
+        if (player == null) return@LaunchedEffect
+        if (!play) {
+            player.pause()
+            player.volume = 0f
+            return@LaunchedEffect
+        }
+        if (!showingFull) {
+            // Keep Instant Replay running while the muted decoder catches up to its clock.
+            player.volume = 0f
+            player.seekTo(timeUs / 1_000)
+            player.playbackParameters = PlaybackParameters(speed + 0.5f)
+            player.play()
+            while (!showingFull) {
+                val fullUs = player.currentPosition * 1_000
+                val frameReady = renderedVideo && player.playbackState == Player.STATE_READY
+                when (replayHandoff(timeUs, fullUs, frameReady)) {
+                    ReplayHandoff.PREPARING, ReplayHandoff.CATCH_UP -> player.play()
+                    ReplayHandoff.WAIT -> player.pause()
+                    ReplayHandoff.SHOW_FULL -> {
+                        timeUs = fullUs
+                        showingFull = true
+                    }
+                }
+                if (!showingFull) delay(10)
+            }
+        }
+        player.playbackParameters = PlaybackParameters(speed)
+        player.volume = if (speaker && speed == 1f) 1f else 0f
+        player.play()
+        while (isActive) {
+            if (player.playbackState == Player.STATE_ENDED) {
+                play = false
+                break
+            }
+            if (player.playbackState == Player.STATE_READY) timeUs = player.currentPosition * 1_000
+            delay(20)
+        }
+    }
+
+    val positions = if (showingFull) fullTimes else instantTimes
+    val maxTime = positions?.lastOrNull() ?: instantTimes.lastOrNull() ?: 0L
     val seek: (Long) -> Unit = { target ->
         timeUs = target.coerceIn(0, maxTime)
-        player?.seekTo(timeUs / 1_000)
+        if (showingFull) player?.seekTo(timeUs / 1_000) else instantSeek++
     }
     val step: (Int) -> Unit = { direction ->
         play = false
-        if (positions.isNotEmpty()) {
+        if (positions != null && positions.isNotEmpty()) {
             val target = (indexAt(positions, timeUs) + direction).coerceIn(positions.indices)
             seek(positions[target])
         }
@@ -204,7 +257,11 @@ private fun ReplayPlayer(viewing: ViewingClip, modifier: Modifier) {
                 },
             contentAlignment = Alignment.Center
         ) {
-            val picture = image
+            val picture = when {
+                !showingFull -> instantImage
+                !play -> fullStill?.image
+                else -> null
+            }
             val transform = Modifier.graphicsLayer {
                 scaleX = zoom
                 scaleY = zoom
@@ -220,12 +277,14 @@ private fun ReplayPlayer(viewing: ViewingClip, modifier: Modifier) {
                 }
             }
             if (picture != null) {
-                Image(
-                    picture, "Replay frame", Modifier.aspectRatio(picture.width.toFloat() / picture.height).then(transform),
-                    contentScale = ContentScale.Fit
-                )
+                Box(Modifier.matchParentSize().background(Color.Black), contentAlignment = Alignment.Center) {
+                    Image(
+                        picture, "Replay frame", Modifier.aspectRatio(picture.width.toFloat() / picture.height).then(transform),
+                        contentScale = ContentScale.Fit
+                    )
+                }
             }
-            if (uri == null && instant != null) {
+            if (!showingFull && instant != null) {
                 Text(
                     "Instant replay · ${viewing.percent}%",
                     modifier = Modifier.align(Alignment.TopStart).padding(8.dp).background(Color.Black).padding(6.dp),
@@ -258,13 +317,15 @@ private fun ReplayPlayer(viewing: ViewingClip, modifier: Modifier) {
             }
             FilterChip(
                 selected = speaker, onClick = { speaker = !speaker },
-                enabled = uri != null && speed == 1f,
+                enabled = showingFull && uri != null && speed == 1f,
                 label = { Text(if (speaker) "Sound on" else "Sound off") }
             )
             Text(recordingTime(timeUs / 1_000))
         }
     }
 }
+
+private data class ReplayStill(val index: Int, val image: ImageBitmap)
 
 @Composable
 private fun StepButton(label: String, step: (Int) -> Unit) {
