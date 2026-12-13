@@ -31,8 +31,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -59,6 +61,8 @@ class MainActivity : ComponentActivity() {
     private var resumed = false
     private var nearby by mutableStateOf(false)
     private var duty: PairDuty? = null
+    private var nfcMode: PairDuty.Mode? = null
+    private var lastScreenEvent: String? = null
     private var cameraPrompted = false
     private val requestPermissions = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -104,15 +108,17 @@ class MainActivity : ComponentActivity() {
             MaterialTheme(colorScheme = colors) {
                 Surface(Modifier.fillMaxSize()) {
                     val screen = Modifier.fillMaxSize().safeDrawingPadding().padding(12.dp)
-                    if (state.role == Role.REMOTE && media.screen == RemoteScreen.REPLAY && media.viewing != null) {
+                    val route = sessionScreen(state, media, nearby)
+                    SideEffect { recordScreen(route, state) }
+                    if (route == SessionScreen.REPLAY) {
                         val ref = requireNotNull(media.viewing).ref
                         replayState.SaveableStateProvider("${ref.phoneId}:${ref.id}") {
                             ReplayScreen(state, media, screen)
                         }
-                    } else if (state.role == Role.REMOTE && media.screen == RemoteScreen.CLIPS) {
+                    } else if (route == SessionScreen.CLIPS) {
                         ClipsScreen(state, media, screen)
-                    } else if (nearby && state.linked && !state.needsCamera) {
-                        LiveScreen(state, media, screen)
+                    } else if (route == SessionScreen.LIVE) {
+                        key(state.previewEpoch) { LiveScreen(state, media, screen) }
                     } else Column(
                         modifier = Modifier.safeDrawingPadding().padding(24.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -165,14 +171,32 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         resumed = true
+        lastScreenEvent = null
+        CamwichSession.active?.recordUi("ui activity resumed")
         updateSession()
     }
 
     override fun onPause() {
         resumed = false
         CamwichSession.onScreen.value = false
-        duty?.setMode(PairDuty.Mode.INACTIVE)
+        updateNfc(model.state.value)
+        CamwichSession.active?.recordUi("ui activity paused")
         super.onPause()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        CamwichSession.active?.recordUi("ui window focused=$hasFocus")
+    }
+
+    private fun recordScreen(screen: SessionScreen, state: SessionState) {
+        val session = CamwichSession.active ?: return
+        val event = "ui screen=${screen.name.lowercase()} linked=${state.linked} role=${state.role?.wire} " +
+            "nearby=$nearby needsCamera=${state.needsCamera} epoch=${state.previewEpoch} resumed=$resumed"
+        if (event != lastScreenEvent) {
+            lastScreenEvent = event
+            session.recordUi(event)
+        }
     }
 
     private fun updateSession() {
@@ -210,11 +234,19 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun updateNfc(state: SessionState) {
-        duty?.setMode(when {
+        val pairingDuty = duty ?: return
+        val next = when {
             !resumed || permissionDialogOpen || !nearby || !state.nfcReady -> PairDuty.Mode.INACTIVE
             state.linked -> PairDuty.Mode.LINKED
             else -> PairDuty.Mode.PAIR
-        })
+        }
+        if (next == nfcMode) return
+        nfcMode = next
+        val session = CamwichSession.active
+        val mode = next.name.lowercase()
+        session?.recordUi("ui NFC mode begin mode=$mode epoch=${state.previewEpoch}")
+        pairingDuty.setMode(next)
+        session?.recordUi("ui NFC mode applied mode=$mode epoch=${state.previewEpoch}")
     }
 
     private fun has(name: String) = checkSelfPermission(name) == PackageManager.PERMISSION_GRANTED

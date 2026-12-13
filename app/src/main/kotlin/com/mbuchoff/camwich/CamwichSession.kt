@@ -51,6 +51,7 @@ internal data class SessionState(
     val headline: String = "Tap phones to pair",
     val waitingForTap: Boolean = true,
     val linked: Boolean = false,
+    val previewEpoch: Long = 0L,
     val recording: Boolean = false,
     val role: Role? = null,
     val peer: String? = null,
@@ -337,13 +338,14 @@ class CamwichSession : LifecycleService() {
         commands.open(connection)
         media?.attach(connection, saved.peer.id, role == Role.CAMERA)
         firstLiveFrame = true
+        frame.value = null
         tapped = false
         versionMismatch = false
         state.update {
-            it.copy(linked = true, role = role, peer = saved.peer.name,
+            it.copy(linked = true, role = role, peer = saved.peer.name, previewEpoch = it.previewEpoch + 1,
                 headline = "Connected to ${saved.peer.name}", waitingForTap = false, canForget = false)
         }
-        log.write("linked TLS 1.3 expected peer role=${role.wire} host=${saved.host}")
+        log.write("linked TLS 1.3 expected peer role=${role.wire} host=${saved.host} epoch=${state.value.previewEpoch}")
         refreshCameraPermission()
         return true
     }
@@ -374,6 +376,10 @@ class CamwichSession : LifecycleService() {
                 sendStatus(engine.currentStatus())
             }
         }
+    }
+
+    internal fun recordUi(event: String) {
+        if (active === this) log.write(event)
     }
 
     internal fun openClips() = media?.showClips()
@@ -448,7 +454,7 @@ class CamwichSession : LifecycleService() {
         firstLiveFrame = true
         state.update {
             it.copy(role = updated.role, lensButtons = emptyList(), cameraReady = false, recording = false,
-                error = null, lastClip = null, needsCamera = false)
+                error = null, lastClip = null, needsCamera = false, previewEpoch = it.previewEpoch + 1)
         }
         log.write("roles swapped; role=${updated.role.wire} host=${updated.host}")
         return CommandResult(afterReply = {
@@ -528,11 +534,11 @@ class CamwichSession : LifecycleService() {
                 val incoming = LiveFrame.decode(packet)
                 frame.value = incoming.jpeg
                 state.update { if (it.cameraReady) it else it.copy(cameraReady = true) }
-                media?.frame(incoming)
                 if (firstLiveFrame) {
                     firstLiveFrame = false
-                    log.write("first live frame received")
+                    log.write("first live frame received epoch=${state.value.previewEpoch}")
                 }
+                media?.frame(incoming)
             }
             Wire.Type.LIST, Wire.Type.CLIPS, Wire.Type.GET, Wire.Type.CLIP_DATA -> media?.receive(connection, packet)
             else -> Unit

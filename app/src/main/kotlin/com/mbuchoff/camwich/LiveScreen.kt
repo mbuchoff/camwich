@@ -21,7 +21,6 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.rememberUpdatedState
@@ -40,13 +39,16 @@ import java.util.Locale
 
 @Composable
 internal fun LiveScreen(state: SessionState, media: MediaState, modifier: Modifier = Modifier) {
-    val jpeg by CamwichSession.frame.collectAsState()
-    val bitmap by produceState<ImageBitmap?>(null, jpeg) {
-        value = jpeg?.let { data ->
-            withContext(Dispatchers.Default) {
-                BitmapFactory.decodeByteArray(data, 0, data.size)?.asImageBitmap()
-            }
-        }
+    val bitmap by produceState<ImageBitmap?>(null) {
+        decodeLivePreview(
+            CamwichSession.frame,
+            decode = { data ->
+                withContext(Dispatchers.Default) {
+                    BitmapFactory.decodeByteArray(data, 0, data.size)?.asImageBitmap()
+                }
+            },
+            display = { value = it }
+        )
     }
     val canZoom = state.role == Role.REMOTE && state.lens != "front" && state.zoomMin < state.zoomMax
     val current by rememberUpdatedState(state)
@@ -78,7 +80,12 @@ internal fun LiveScreen(state: SessionState, media: MediaState, modifier: Modifi
             ),
             contentAlignment = Alignment.Center
         ) {
-            bitmap?.let { Image(it, "Live camera", Modifier.fillMaxSize(), contentScale = ContentScale.Fit) }
+            bitmap?.let {
+                Image(
+                    it, "Live camera", Modifier.fillMaxSize().then(livePreviewPresentation(state)),
+                    contentScale = ContentScale.Fit
+                )
+            }
             if (bitmap == null) Text(state.error ?: "Waiting for live picture…", color = Color.White)
             if (state.recording) {
                 Text(
