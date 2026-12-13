@@ -1,0 +1,9 @@
+<resources>
+    <color name="camwich_surface">#FFFBFE</color>
+
+    <style name="Theme.Camwich" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/camwich_surface</item>
+        <item name="android:windowSplashScreenBackground">@color/camwich_surface</item>
+        <item name="android:forceDarkAllowed">false</item>
+    </style>
+</resources>
