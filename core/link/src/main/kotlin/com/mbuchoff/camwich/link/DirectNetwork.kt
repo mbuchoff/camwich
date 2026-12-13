@@ -43,6 +43,7 @@ internal class DirectNetwork(context: Context, private val event: (String) -> Un
             if (settled.group == Group.OTHER) return null
         }
 
+        // The credentials exchanged by NFC let the joiner skip the system peer picker and confirmation.
         val config = WifiP2pConfig.Builder().setNetworkName(pair.network).setPassphrase(pair.password).build()
         event("$operation requested")
         val success = action(operation) { ch, cb ->

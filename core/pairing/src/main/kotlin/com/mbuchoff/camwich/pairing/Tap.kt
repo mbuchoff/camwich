@@ -37,6 +37,7 @@ class Pairing(
     val role: Role,
     val swaps: Long = 0
 ) {
+    // Swap keeps the Wi-Fi Direct host fixed so the existing TLS connection stays up.
     fun withRole(role: Role, swaps: Long) = Pairing(id, peer, network, password, host, role, swaps)
 
     /** Shared on both phones. Credentials and display names are excluded. */

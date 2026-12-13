@@ -27,4 +27,12 @@ Videos are saved on the camera phone in **Movies/Camwich**. Manage them in Photo
 
 Replay opens when a routine ends while the remote is showing Live. In Replay or Clips, use **Replay** to switch to the newest clip. Step forward or backward one frame or hold a frame control to repeat. Pinch and pan to inspect the image, then double-tap to reset. Sound is available at 1× after the full clip arrives.
 
+## Pairing and connection
+
+A physical tap while Camwich shows the pairing prompt is the confirmation. Pairing exchanges SHA-256 fingerprints of the phones' public keys and gives the joining phone the credentials for a dedicated Wi-Fi Direct group. Later taps between the paired phones reuse the saved credentials. All app traffic uses mutual TLS 1.3 pinned to those fingerprints, so access to the Wi-Fi Direct group alone does not grant access to Camwich.
+
+The phone that was the camera at pairing time remains the Wi-Fi Direct host and TLS server until the pair is replaced. Both phones run a foreground service to keep the session available when either screen locks.
+
 For development, `tools/tap-relay.py READER_SERIAL CARD_SERIAL` relays the app's NFC exchange between two foreground debug builds. Set `ADB` if adb is outside your path. The tool reports whether the reply carried credentials without printing their values.
+
+The earlier local prototype uses a different NFC application ID and cannot pair with Camwich.
