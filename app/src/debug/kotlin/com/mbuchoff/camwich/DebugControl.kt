@@ -70,6 +70,13 @@ class DebugControl : BroadcastReceiver() {
                     active.closeConnection()
                     "ok"
                 }
+                "simulate-absent-join" -> {
+                    val count = intent.getIntExtra("count", 5).coerceIn(0, 15)
+                    check(count == 0 || (active.isDirectJoiner() && CamwichSession.state.value.linked))
+                    SessionLimits.absentJoinAttempts.set(count)
+                    if (count > 0) active.closeConnection()
+                    "ok"
+                }
                 "drop-first-frames" -> {
                     SessionLimits.skipFrames.set(intent.getIntExtra("count", 5).coerceIn(0, 100))
                     "ok"

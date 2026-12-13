@@ -1,6 +1,7 @@
 package com.mbuchoff.camwich
 
 import android.Manifest.permission
+import android.app.ActivityManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -72,7 +73,10 @@ class CamwichSession : LifecycleService() {
     private val store by lazy { PairStore(this) }
     private val log by lazy { EventLog(this) }
     private val appVersion by lazy { packageManager.getPackageInfo(packageName, 0).versionName.orEmpty() }
-    private var stopped = false
+    private enum class StopReason { NOTIFICATION, TASK_REMOVED, SHUTDOWN, IDLE }
+
+    @Volatile private var stopReason: StopReason? = null
+    private var stopCompleted = false
     @Volatile private var pair: Pairing? = null
     @Volatile private var identity: Identity? = null
     private var direct: DirectLink? = null
@@ -89,7 +93,7 @@ class CamwichSession : LifecycleService() {
     private val platformEvents = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
-                Intent.ACTION_SHUTDOWN -> endSession()
+                Intent.ACTION_SHUTDOWN -> endSession(StopReason.SHUTDOWN)
                 WifiManager.WIFI_STATE_CHANGED_ACTION -> if (!state.value.linked) showUnpairedWifiState()
             }
         }
@@ -111,9 +115,9 @@ class CamwichSession : LifecycleService() {
         wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Camwich:session")
         scope.launch {
             val idle = SessionIdle()
-            while (!stopped) {
+            while (stopReason == null) {
                 if (idle.expired(SystemClock.elapsedRealtime(), state.value.linked, localRecording(),
-                        onScreen.value && power.isInteractive, SessionLimits.idleMs)) endSession()
+                        onScreen.value && power.isInteractive, SessionLimits.idleMs)) endSession(StopReason.IDLE)
                 delay(1_000)
             }
         }
@@ -122,10 +126,10 @@ class CamwichSession : LifecycleService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
         if (intent?.action == STOP) {
-            endSession()
+            endSession(StopReason.NOTIFICATION)
             return START_NOT_STICKY
         }
-        if (stopped) return START_NOT_STICKY
+        if (stopReason != null) return START_NOT_STICKY
         updateForegroundTypes()
         if (identity == null && direct == null) {
             scope.launch { initialize() }
@@ -154,16 +158,27 @@ class CamwichSession : LifecycleService() {
         pair = store.read()
         direct = DirectLink(
             this, scope, local, SessionLimits::canConnect,
-            ::waiting, ::hello, ::connected, ::receive, ::disconnected, log::write
+            ::waiting, ::hello, ::connected, ::receive, ::disconnected, log::write, SessionLimits::consumeAbsentJoin
         )
         state.update { it.copy(nfcReady = true) }
         log.write("session started")
         log.write("session clock wallMs=${System.currentTimeMillis()}")
+        logPreviousProcessExit()
         if (pair != null) {
             holdWakeLock()
             direct?.usePair(pair)
         } else {
             showUnpairedWifiState()
+        }
+    }
+
+    private fun logPreviousProcessExit() {
+        if (loggedPreviousProcessExit) return
+        loggedPreviousProcessExit = true
+        runCatching {
+            getSystemService(ActivityManager::class.java).getHistoricalProcessExitReasons(packageName, 0, 1).firstOrNull()
+        }.getOrNull()?.let { exit ->
+            log.write("previous process exit wallMs=${exit.timestamp} reason=${exit.reason} status=${exit.status}")
         }
     }
 
@@ -243,7 +258,7 @@ class CamwichSession : LifecycleService() {
         }
     }
 
-    private fun acceptingTap() = !stopped && onScreen.value && state.value.nfcReady && !state.value.linked
+    private fun acceptingTap() = stopReason == null && onScreen.value && state.value.nfcReady && !state.value.linked
 
     private fun localRecording() = camera?.isRecording() == true ||
         state.value.let { it.role == Role.CAMERA && it.recording }
@@ -368,6 +383,8 @@ class CamwichSession : LifecycleService() {
     internal suspend fun availableOffline(ref: ClipRef) = media?.availableOffline(ref) == true
     internal fun savedClipUri(id: String) = clips?.uri(id)
     internal fun closeConnection() = connected?.close()
+
+    internal fun isDirectJoiner() = pair?.host == false
     internal fun thumbnail(ref: ClipRef) = media?.thumbnail(ref)
     internal fun showPrompt() = media?.showPrompt()
     internal fun leaveMedia() = media?.leave(state.value.linked)
@@ -555,12 +572,17 @@ class CamwichSession : LifecycleService() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        endSession()
+        endSession(StopReason.TASK_REMOVED)
     }
 
-    private fun endSession() {
-        if (stopped) return
-        stopped = true
+    private fun endSession(reason: StopReason) {
+        if (stopReason != null) return
+        stopReason = reason
+        val code = reason.name.lowercase()
+        log.write(
+            "session stopping reason=$code linked=${state.value.linked} recording=${localRecording()} " +
+                "visible=${onScreen.value} idleLimitMs=${SessionLimits.idleMs}"
+        )
         if (onScreen.value) closeScreen.tryEmit(Unit)
         scope.launch {
             if (state.value.role == Role.REMOTE && state.value.linked) {
@@ -568,13 +590,18 @@ class CamwichSession : LifecycleService() {
             }
             withTimeoutOrNull(3_000) { camera?.close() }
             direct?.close()
-            log.write("session stopped")
+            stopCompleted = true
+            log.write("session stopped reason=$code")
             stopForeground(Service.STOP_FOREGROUND_REMOVE)
             stopSelf()
         }
     }
 
     override fun onDestroy() {
+        if (!stopCompleted) {
+            val reason = stopReason?.name?.lowercase() ?: "framework"
+            log.write("session destroyed before completed stop reason=$reason")
+        }
         active = null
         unregisterReceiver(platformEvents)
         connected?.close()
@@ -587,6 +614,7 @@ class CamwichSession : LifecycleService() {
     }
 
     internal companion object {
+        private var loggedPreviousProcessExit = false
         private const val CHANNEL = "session"
         private const val STOP = "com.mbuchoff.camwich.STOP"
         val state = MutableStateFlow(SessionState())

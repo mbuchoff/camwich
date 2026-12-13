@@ -5,5 +5,7 @@ internal object SessionLimits {
 
     fun canConnect() = true
 
+    fun consumeAbsentJoin() = false
+
     fun keepRecordingFrame() = true
 }
