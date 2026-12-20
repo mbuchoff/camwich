@@ -159,7 +159,8 @@ class CamwichSession : LifecycleService() {
         pair = store.read()
         direct = DirectLink(
             this, scope, local, SessionLimits::canConnect,
-            ::waiting, ::hello, ::connected, ::receive, ::disconnected, log::write, SessionLimits::consumeAbsentJoin
+            ::waiting, ::hello, ::connected, ::receive, ::disconnected, ::recordPreviewCounts,
+            log::write, SessionLimits::consumeAbsentJoin
         )
         state.update { it.copy(nfcReady = true) }
         log.write("session started")
@@ -498,6 +499,10 @@ class CamwichSession : LifecycleService() {
         if (state.value.role != Role.CAMERA) return
         frame.value = next.jpeg
         if (!next.recording || SessionLimits.keepRecordingFrame()) connected?.sendFrame(next.packet())
+    }
+
+    private fun recordPreviewCounts(second: Long, sent: Int, received: Int) {
+        if (state.value.recording) log.write("preview frames second=$second sent=$sent received=$received")
     }
 
     private suspend fun receive(connection: PeerConnection, packet: Wire.Packet) {

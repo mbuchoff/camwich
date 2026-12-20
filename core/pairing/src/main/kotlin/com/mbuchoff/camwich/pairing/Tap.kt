@@ -86,11 +86,14 @@ object Tap {
     private val networkName = Regex("DIRECT-[A-Za-z0-9]{2}-Camwich")
     private val passwordText = Regex("[A-Za-z0-9]{16}")
     private val select = byteArrayOf(0, 0xA4.toByte(), 4, 0, 7, 0xF0.toByte(), 0x52, 0x43, 0x41, 0x4D, 0x50, 0x32, 0)
+    private val selectWithoutLe = select.copyOf(12)
     private val ok = byteArrayOf(0x90.toByte(), 0)
     private val invalid = byteArrayOf(0x6A, 0x80.toByte())
     private val denied = byteArrayOf(0x69, 0x85.toByte())
     val SELECT get() = select.copyOf()
     val CONDITIONS_NOT_SATISFIED get() = denied.copyOf()
+
+    fun isSelect(command: ByteArray) = command.contentEquals(select) || command.contentEquals(selectWithoutLe)
 
     class Reply(val response: ByteArray, val pair: Pairing? = null, val samePair: Boolean = false, val refusedDuringRecording: Boolean = false)
 
@@ -118,7 +121,7 @@ object Tap {
 
     fun respond(local: Phone, stored: Pairing?, command: ByteArray, accepting: Boolean, recording: Boolean): Reply {
         if (!accepting) return Reply(denied.copyOf())
-        if (command.contentEquals(select) || command.contentEquals(select.copyOf(12))) {
+        if (isSelect(command)) {
             return Reply(encode(local.hello(stored)))
         }
         return runCatching {

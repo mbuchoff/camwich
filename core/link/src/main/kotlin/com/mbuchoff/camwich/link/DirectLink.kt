@@ -32,6 +32,7 @@ class DirectLink(
     private val onHello: (PeerConnection, Wire.Packet) -> Boolean,
     private val onPacket: suspend (PeerConnection, Wire.Packet) -> Unit,
     private val onDisconnected: (PeerConnection) -> Unit,
+    private val onPreviewCounts: (second: Long, sent: Int, received: Int) -> Unit,
     private val event: (String) -> Unit,
     private val simulateAbsentJoin: () -> Boolean = { false }
 ) {
@@ -190,7 +191,8 @@ class DirectLink(
                         linked
                     }
                 },
-                { packet -> withContext(Dispatchers.Main.immediate) { if (generation == gen) onPacket(connection, packet) } }
+                { packet -> withContext(Dispatchers.Main.immediate) { if (generation == gen) onPacket(connection, packet) } },
+                onPreviewCounts
             )
         } catch (error: CancellationException) {
             throw error

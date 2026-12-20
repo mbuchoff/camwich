@@ -1,9 +1,11 @@
 package com.mbuchoff.camwich.link
 
+import android.os.SystemClock
 import com.mbuchoff.camwich.protocol.Wire
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -49,7 +51,8 @@ class PeerConnection internal constructor(private val socket: SSLSocket) : Contr
     internal suspend fun run(
         hello: Wire.Packet,
         onHello: suspend (Wire.Packet) -> Boolean,
-        onPacket: suspend (Wire.Packet) -> Unit
+        onPacket: suspend (Wire.Packet) -> Unit,
+        onPreviewCounts: (second: Long, sent: Int, received: Int) -> Unit
     ) = withContext(Dispatchers.IO) {
         try {
             socket.tcpNoDelay = true
@@ -63,6 +66,13 @@ class PeerConnection internal constructor(private val socket: SSLSocket) : Contr
             require(received.type == Wire.Type.HELLO)
             if (!onHello(received)) return@withContext
             coroutineScope {
+                val counts = PreviewFrameCounts(SystemClock::elapsedRealtime)
+                val reporter = launch {
+                    while (isActive) {
+                        delay(1_000)
+                        counts.drain().forEach { sample -> onPreviewCounts(sample.second, sample.sent, sample.received) }
+                    }
+                }
                 val writer = launch {
                     try {
                         while (isActive) {
@@ -70,6 +80,7 @@ class PeerConnection internal constructor(private val socket: SSLSocket) : Contr
                                 ?: clips.tryReceive().getOrNull()
                             if (packet != null) {
                                 Wire.write(output, packet)
+                                if (packet.type == Wire.Type.FRAME) counts.sent()
                             } else if (withTimeoutOrNull(400) { outgoing.receiveCatching() } == null) {
                                 Wire.write(output, Wire.ping)
                             }
@@ -81,11 +92,13 @@ class PeerConnection internal constructor(private val socket: SSLSocket) : Contr
                 try {
                     while (isActive) {
                         val packet = Wire.read(input)
+                        if (packet.type == Wire.Type.FRAME) counts.received()
                         if (packet.type != null && packet.type != Wire.Type.PING) onPacket(packet)
                     }
                 } finally {
                     close()
                     writer.cancel()
+                    reporter.cancel()
                 }
             }
         } finally {

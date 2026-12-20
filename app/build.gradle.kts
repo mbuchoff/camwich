@@ -26,6 +26,7 @@ android {
         targetSdk = 36
         versionCode = 1
         versionName = "1.0.0"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     val camwichKey = if (signingFile.isFile) {
         signingConfigs.create("camwich") {
@@ -57,4 +58,8 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer:1.5.1")
     testImplementation(kotlin("test-junit"))
     testImplementation("org.json:json:20240303")
+    androidTestImplementation(platform("androidx.compose:compose-bom:2025.01.01"))
+    androidTestImplementation("androidx.compose.ui:ui-test-junit4")
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
 }

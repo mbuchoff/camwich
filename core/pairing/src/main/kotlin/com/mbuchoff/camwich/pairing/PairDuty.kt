@@ -7,7 +7,7 @@ import android.nfc.cardemulation.CardEmulation
 import android.nfc.tech.IsoDep
 import android.os.Handler
 import android.os.Looper
-import java.util.concurrent.atomic.AtomicBoolean
+import android.os.SystemClock
 
 class PairDuty(
     private val activity: Activity,
@@ -16,14 +16,19 @@ class PairDuty(
     private val exchange: ((ByteArray) -> ByteArray) -> Unit
 ) {
     private val handler = Handler(Looper.getMainLooper())
-    private val reading = AtomicBoolean()
-    private var generation = 0
+    private val cycle = PairDutyCycle(
+        now = SystemClock::uptimeMillis,
+        schedule = { delay, task -> handler.postDelayed(task, delay) },
+        phaseDuration = { (200L..600L).random() },
+        enableReader = ::enableReader,
+        enableCard = ::enableCard
+    )
     private var mode = Mode.INACTIVE
 
     fun setMode(next: Mode) {
         if (next == mode) return
-        val current = ++generation
         mode = next
+        cycle.stop()
         handler.removeCallbacksAndMessages(null)
         runCatching { adapter.disableReaderMode(activity) }
         runCatching { adapter.resetDiscoveryTechnology(activity) }
@@ -32,7 +37,7 @@ class PairDuty(
             Mode.INACTIVE -> Unit
             Mode.PAIR -> {
                 runCatching { CardEmulation.getInstance(adapter).setPreferredService(activity, card) }
-                cycle(current)
+                cycle.start()
             }
             Mode.LINKED -> runCatching {
                 adapter.setDiscoveryTechnology(activity, NfcAdapter.FLAG_READER_DISABLE, NfcAdapter.FLAG_LISTEN_DISABLE)
@@ -40,25 +45,26 @@ class PairDuty(
         }
     }
 
-    private fun cycle(current: Int) {
-        if (current != generation) return
+    fun cardSelected() = cycle.cardSelected()
+
+    fun cardDeactivated() = cycle.cardDeactivated()
+
+    private fun enableReader(reader: PairDutyCycle.ReaderPhase) {
         runCatching { adapter.resetDiscoveryTechnology(activity) }
         runCatching {
             adapter.enableReaderMode(
                 activity,
                 { tag ->
-                    val iso = IsoDep.get(tag)
-                    if (iso != null && reading.compareAndSet(false, true)) {
+                    reader.exchange {
+                        val iso = IsoDep.get(tag) ?: return@exchange
                         try {
                             iso.use {
                                 it.connect()
-                                it.timeout = 2_000
+                                it.timeout = PairDutyCycle.TRANSCEIVE_TIMEOUT_MS
                                 exchange(it::transceive)
                             }
                         } catch (_: java.io.IOException) {
                             // The phones may be pulled apart at any point in a tap.
-                        } finally {
-                            reading.set(false)
                         }
                     }
                 },
@@ -67,19 +73,14 @@ class PairDuty(
                 null
             )
         }
-        handler.postDelayed({
-            if (current != generation) return@postDelayed
-            runCatching { adapter.disableReaderMode(activity) }
-            runCatching {
-                adapter.setDiscoveryTechnology(activity, NfcAdapter.FLAG_READER_DISABLE, NfcAdapter.FLAG_LISTEN_KEEP)
-            }
-            handler.postDelayed({ cycle(current) }, phaseDuration())
-        }, phaseDuration())
+    }
+
+    private fun enableCard() {
+        runCatching { adapter.disableReaderMode(activity) }
+        runCatching {
+            adapter.setDiscoveryTechnology(activity, NfcAdapter.FLAG_READER_DISABLE, NfcAdapter.FLAG_LISTEN_KEEP)
+        }
     }
 
     enum class Mode { INACTIVE, PAIR, LINKED }
-
-    internal companion object {
-        fun phaseDuration() = (200L..600L).random()
-    }
 }

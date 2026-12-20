@@ -52,6 +52,7 @@ import kotlinx.coroutines.launch
 
 internal class SessionViewModel : ViewModel() {
     val state = CamwichSession.state
+    var fillPreview by mutableStateOf(false)
 }
 
 class MainActivity : ComponentActivity() {
@@ -118,7 +119,9 @@ class MainActivity : ComponentActivity() {
                     } else if (route == SessionScreen.CLIPS) {
                         ClipsScreen(state, media, screen)
                     } else if (route == SessionScreen.LIVE) {
-                        key(state.previewEpoch) { LiveScreen(state, media, screen) }
+                        key(state.previewEpoch) {
+                            LiveScreen(state, media, model.fillPreview, { model.fillPreview = !model.fillPreview }, screen)
+                        }
                     } else Column(
                         modifier = Modifier.safeDrawingPadding().padding(24.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -171,6 +174,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         resumed = true
+        PairCard.duty = duty
         lastScreenEvent = null
         CamwichSession.active?.recordUi("ui activity resumed")
         updateSession()
@@ -178,6 +182,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         resumed = false
+        if (PairCard.duty === duty) PairCard.duty = null
         CamwichSession.onScreen.value = false
         updateNfc(model.state.value)
         CamwichSession.active?.recordUi("ui activity paused")

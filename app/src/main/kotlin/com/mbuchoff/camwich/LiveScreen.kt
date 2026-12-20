@@ -6,6 +6,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -38,7 +39,13 @@ import kotlinx.coroutines.withContext
 import java.util.Locale
 
 @Composable
-internal fun LiveScreen(state: SessionState, media: MediaState, modifier: Modifier = Modifier) {
+internal fun LiveScreen(
+    state: SessionState,
+    media: MediaState,
+    fillPreview: Boolean,
+    togglePreviewFill: () -> Unit,
+    modifier: Modifier = Modifier
+) {
     val bitmap by produceState<ImageBitmap?>(null) {
         decodeLivePreview(
             CamwichSession.frame,
@@ -50,8 +57,6 @@ internal fun LiveScreen(state: SessionState, media: MediaState, modifier: Modifi
             display = { value = it }
         )
     }
-    val canZoom = state.role == Role.REMOTE && state.lens != "front" && state.zoomMin < state.zoomMax
-    val current by rememberUpdatedState(state)
     Column(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
             Modifier.fillMaxWidth(),
@@ -61,40 +66,11 @@ internal fun LiveScreen(state: SessionState, media: MediaState, modifier: Modifi
             Text(if (state.role == Role.CAMERA) "Camera" else "Remote", style = MaterialTheme.typography.titleLarge)
             state.peer?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
         }
-        Box(
-            Modifier.fillMaxWidth().weight(1f).background(Color.Black).then(
-                if (canZoom) Modifier.pointerInput(Unit) {
-                    awaitEachGesture {
-                        awaitFirstDown(requireUnconsumed = false)
-                        var zoom = current.zoom
-                        do {
-                            val event = awaitPointerEvent()
-                            if (event.changes.count { it.pressed } >= 2) {
-                                zoom = (zoom * event.calculateZoom()).coerceIn(current.zoomMin, current.zoomMax)
-                                CamwichSession.active?.action("zoom", zoom = zoom)
-                                event.changes.forEach { it.consume() }
-                            }
-                        } while (event.changes.any { it.pressed })
-                    }
-                } else Modifier
-            ),
-            contentAlignment = Alignment.Center
-        ) {
-            bitmap?.let {
-                Image(
-                    it, "Live camera", Modifier.fillMaxSize().then(livePreviewPresentation(state)),
-                    contentScale = ContentScale.Fit
-                )
-            }
-            if (bitmap == null) Text(state.error ?: "Waiting for live picture…", color = Color.White)
-            if (state.recording) {
-                Text(
-                    "● REC  ${recordingTime(state.recMs)}",
-                    modifier = Modifier.align(Alignment.TopStart).padding(8.dp).background(Color.Black).padding(6.dp),
-                    color = Color(0xFFFF7777)
-                )
-            }
-        }
+        LivePicture(
+            bitmap, state, fillPreview, togglePreviewFill,
+            onZoom = { CamwichSession.active?.action("zoom", zoom = it) },
+            modifier = Modifier.fillMaxWidth().weight(1f)
+        )
         if (bitmap != null) state.error?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
         if (state.lensButtons.isNotEmpty()) {
             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -118,6 +94,60 @@ internal fun LiveScreen(state: SessionState, media: MediaState, modifier: Modifi
                 AssistChip(onClick = { CamwichSession.active?.openLatestClip() }, label = { Text("Replay") }, enabled = media.recent != null)
                 AssistChip(onClick = { CamwichSession.active?.openClips() }, label = { Text("Clips") })
             }
+        }
+    }
+}
+
+@Composable
+internal fun LivePicture(
+    bitmap: ImageBitmap?,
+    state: SessionState,
+    fillPreview: Boolean,
+    togglePreviewFill: () -> Unit,
+    onZoom: (Float) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val isRemote = state.role == Role.REMOTE
+    val canZoom = isRemote && state.lens != "front" && state.zoomMin < state.zoomMax
+    val current by rememberUpdatedState(state)
+    val sendZoom by rememberUpdatedState(onZoom)
+    val toggleFill by rememberUpdatedState(togglePreviewFill)
+    Box(
+        modifier.background(Color.Black).then(
+            if (isRemote && bitmap != null) Modifier.pointerInput(Unit) {
+                detectTapGestures(onDoubleTap = { toggleFill() })
+            } else Modifier
+        ).then(
+            if (canZoom) Modifier.pointerInput(Unit) {
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    var zoom = current.zoom
+                    do {
+                        val event = awaitPointerEvent()
+                        if (event.changes.count { it.pressed } >= 2) {
+                            zoom = (zoom * event.calculateZoom()).coerceIn(current.zoomMin, current.zoomMax)
+                            sendZoom(zoom)
+                            event.changes.forEach { it.consume() }
+                        }
+                    } while (event.changes.any { it.pressed })
+                }
+            } else Modifier
+        ),
+        contentAlignment = Alignment.Center
+    ) {
+        bitmap?.let {
+            Image(
+                it, "Live camera", Modifier.fillMaxSize().then(livePreviewPresentation(state)),
+                contentScale = if (isRemote && fillPreview) ContentScale.Crop else ContentScale.Fit
+            )
+        }
+        if (bitmap == null) Text(state.error ?: "Waiting for live picture…", color = Color.White)
+        if (state.recording) {
+            Text(
+                "● REC  ${recordingTime(state.recMs)}",
+                modifier = Modifier.align(Alignment.TopStart).padding(8.dp).background(Color.Black).padding(6.dp),
+                color = Color(0xFFFF7777)
+            )
         }
     }
 }
