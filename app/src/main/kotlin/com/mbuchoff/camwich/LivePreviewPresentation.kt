@@ -11,11 +11,28 @@ import androidx.compose.ui.platform.LocalView
 
 @Composable
 internal fun livePreviewPresentation(state: SessionState): Modifier {
-    val view = LocalView.current
     val session = CamwichSession.active
     val role = state.role?.wire
     val epoch = state.previewEpoch
-    val draw = remember(view, session, role, epoch) { PreviewDraw() }
+    return framePresentation(
+        key = remember(session, role, epoch) { Any() },
+        onDraw = { at, focused ->
+            session?.recordUi("first live frame drawn role=$role epoch=$epoch focused=$focused drawElapsedMs=$at")
+        },
+        onCommit = { at, focused ->
+            session?.recordUi("first live frame committed role=$role epoch=$epoch focused=$focused commitElapsedMs=$at")
+        }
+    )
+}
+
+@Composable
+internal fun framePresentation(
+    key: Any,
+    onDraw: (Long, Boolean) -> Unit = { _, _ -> },
+    onCommit: (Long, Boolean) -> Unit
+): Modifier {
+    val view = LocalView.current
+    val draw = remember(view, key) { PreviewDraw() }
 
     DisposableEffect(view, draw) {
         val observer = view.viewTreeObserver
@@ -24,8 +41,7 @@ internal fun livePreviewPresentation(state: SessionState): Modifier {
             val committedAt = SystemClock.elapsedRealtime()
             view.post {
                 if (!disposed && draw.elapsedMs != null) {
-                    session?.recordUi("first live frame committed role=$role epoch=$epoch " +
-                        "focused=${view.hasWindowFocus()} commitElapsedMs=$committedAt")
+                    onCommit(committedAt, view.hasWindowFocus())
                 }
             }
         }
@@ -55,7 +71,7 @@ internal fun livePreviewPresentation(state: SessionState): Modifier {
             draw.elapsedMs = drawnAt
             val focused = view.hasWindowFocus()
             view.post {
-                session?.recordUi("first live frame drawn role=$role epoch=$epoch focused=$focused drawElapsedMs=$drawnAt")
+                onDraw(drawnAt, focused)
             }
         }
     }

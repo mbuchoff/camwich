@@ -7,6 +7,9 @@ import android.os.SystemClock
 import com.mbuchoff.camwich.camera.CameraFixtures
 import com.mbuchoff.camwich.pairing.Tap
 import com.mbuchoff.camwich.pairing.Role
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import java.util.Base64
 
 class DebugControl : BroadcastReceiver() {
@@ -14,6 +17,20 @@ class DebugControl : BroadcastReceiver() {
         if (intent.action != "com.mbuchoff.camwich.DEBUG") return
         val session = CamwichSession.active
         val action = intent.getStringExtra("operation")
+        if (action?.startsWith("virtual-") == true) {
+            val completion = goAsync()
+            CoroutineScope(Dispatchers.Main.immediate).launch {
+                try {
+                    completion.resultData = LocalFixtureControl.handle(context, intent, action)
+                } catch (error: Exception) {
+                    android.util.Log.w("CamwichLocalFixture", "Operation failed: $action", error)
+                    completion.resultData = "refused: ${error.javaClass.simpleName}"
+                } finally {
+                    completion.finish()
+                }
+            }
+            return
+        }
         if (action == "tls-loopback" || action == "tls-reject") {
             val completion = goAsync()
             Thread {

@@ -1,7 +1,6 @@
 package com.mbuchoff.camwich.link
 
 import android.content.Context
-import android.os.SystemClock
 import com.mbuchoff.camwich.pairing.Identity
 import com.mbuchoff.camwich.pairing.Pairing
 import com.mbuchoff.camwich.protocol.Wire
@@ -36,27 +35,27 @@ class DirectLink(
     private val event: (String) -> Unit,
     private val simulateAbsentJoin: () -> Boolean = { false }
 ) {
-    private val network = DirectNetwork(context, event)
+    private val network = directPlatform(context, event)
     private val change = Mutex()
     private var current: Pairing? = null
     private var job: Job? = null
     private var sockets = SocketOwnership()
     private val reconnect = ReconnectWindow()
-    private var recovery = DirectRecovery(SystemClock::elapsedRealtime)
+    private var recovery = DirectRecovery(::directNow)
     private var generation = 0
 
     suspend fun usePair(pair: Pairing?, tapped: Boolean = false): Boolean = change.withLock {
         val previous = current
         val sameNetwork = previous != null && pair != null && pair.id == previous.id
         val running = job?.isActive == true
-        if (sameNetwork && running && (!tapped || !reconnect.canRestart(SystemClock.elapsedRealtime()))) {
+        if (sameNetwork && running && (!tapped || !reconnect.canRestart(directNow()))) {
             return@withLock false
         }
         if (previous == null && pair == null) return@withLock false
         stopAttempt()
         if (!sameNetwork) {
             network.leave(previous)
-            recovery = DirectRecovery(SystemClock::elapsedRealtime)
+            recovery = DirectRecovery(::directNow)
         }
         current = pair
         if (pair != null) {
@@ -65,7 +64,7 @@ class DirectLink(
             val owner = SocketOwnership()
             sockets = owner
             val gen = generation
-            reconnect.begin(SystemClock.elapsedRealtime())
+            reconnect.begin(directNow())
             job = scope.launch {
                 var unreachableAttempts = 0
                 while (isActive) {
@@ -199,7 +198,7 @@ class DirectLink(
         } catch (_: Exception) {
             // A bad handshake, malformed envelope, or missing heartbeat ends this connection.
         } finally {
-            if (generation == gen) reconnect.linkLost(SystemClock.elapsedRealtime())
+            if (generation == gen) reconnect.linkLost(directNow())
             onDisconnected(connection)
         }
     }

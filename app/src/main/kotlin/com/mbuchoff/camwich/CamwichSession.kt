@@ -88,9 +88,9 @@ class CamwichSession : LifecycleService() {
     private var firstLiveFrame = true
     private var lastStatusAt = 0L
     private var previousStatus: CameraStatus? = null
-    private val commands = SessionCommands({ pair }, ::swap, ::runCommand) { message ->
+    private val commands = SessionCommands({ pair }, ::swap, ::runCommand, failure = { message ->
         state.update { it.copy(error = message) }
-    }
+    })
     private val platformEvents = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
@@ -292,6 +292,7 @@ class CamwichSession : LifecycleService() {
             getSystemService(VibratorManager::class.java).defaultVibrator.vibrate(
                 VibrationEffect.createOneShot(70, VibrationEffect.DEFAULT_AMPLITUDE)
             )
+            SessionLimits.pairingFeedback(log::write)
         }
     }
 
@@ -512,7 +513,7 @@ class CamwichSession : LifecycleService() {
                 runCatching { commands.receive(connection, packet) }.onFailure { connection.close() }
             }
             // Apply a confirmed Swap before the packet after its answer is read.
-            Wire.Type.ANSWER -> commands.receive(connection, packet)
+            Wire.Type.ANSWER -> commands.receive(connection, packet) { clip -> replayReceipt("answer", clip, log::write) }
             Wire.Type.CAMERA_INFO -> {
                 if (state.value.role != Role.REMOTE) return
                 val info = packet.json()
@@ -526,9 +527,11 @@ class CamwichSession : LifecycleService() {
                 val status = packet.json()
                 val error = if (status.isNull("error")) null else status.getString("error")
                 val latest = if (status.isNull("lastClip")) null else status.getString("lastClip")
-                media?.remoteStatus(status.getBoolean("rec"), latest, status.getLong("recMs"))
+                val recording = status.getBoolean("rec")
+                if (!recording && state.value.recording && latest != null) replayReceipt("status", latest, log::write)
+                media?.remoteStatus(recording, latest, status.getLong("recMs"))
                 state.update {
-                    it.copy(recording = status.getBoolean("rec"), recMs = status.getLong("recMs"),
+                    it.copy(recording = recording, recMs = status.getLong("recMs"),
                         lens = status.getString("lens"), zoom = status.getDouble("zoom").toFloat(),
                         cameraReady = error == null || status.getBoolean("rec"),
                         error = error, lastClip = latest)

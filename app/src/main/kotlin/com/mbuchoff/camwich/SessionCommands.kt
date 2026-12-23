@@ -14,7 +14,8 @@ internal class SessionCommands(
     private val currentPair: () -> Pairing?,
     private val applySwap: suspend (Pairing) -> CommandResult,
     private val runLocal: suspend (JSONObject) -> CommandResult,
-    private val failure: (String) -> Unit
+    private val failure: (String) -> Unit,
+    private val nowMs: () -> Long = SystemClock::elapsedRealtime
 ) {
     private class Pending(
         val action: String,
@@ -51,7 +52,7 @@ internal class SessionCommands(
         val connection = peer ?: return CommandResult("Connection lost")
         when (action) {
             "zoom" -> {
-                val now = SystemClock.elapsedRealtime()
+                val now = nowMs()
                 if (now - lastZoom < 100) return CommandResult()
                 lastZoom = now
             }
@@ -75,7 +76,7 @@ internal class SessionCommands(
         }
     }
 
-    suspend fun receive(connection: ControlChannel, packet: Wire.Packet) {
+    suspend fun receive(connection: ControlChannel, packet: Wire.Packet, stopConfirmed: (String) -> Unit = {}) {
         val body = packet.json()
         val commandId = body.getLong("id")
         require(commandId > 0)
@@ -109,6 +110,7 @@ internal class SessionCommands(
                 if (pending.result.isCompleted) return
                 val error = if (body.getBoolean("ok")) null else body.optString("error", "Command refused")
                 val clip = if (body.isNull("clip")) null else body.getString("clip")
+                if (pending.action == "stop" && error == null && clip != null) stopConfirmed(clip)
                 val swapFrom = pending.swapFrom
                 val result = if (error == null && swapFrom != null) applySwap(swapFrom) else CommandResult(error, clip)
                 result.afterReply?.invoke()

@@ -87,17 +87,22 @@ class CameraEngine(
     private var frameSeq = 0
     @Volatile private var firstFrameUs = Long.MAX_VALUE
     @Volatile private var physical: String? = null
+    private val applyOrientation: (Int) -> Unit = ::orientationChanged
     private val orientation = object : OrientationEventListener(context) {
         override fun onOrientationChanged(angle: Int) {
-            if (angle == ORIENTATION_UNKNOWN) return
-            rotation = when (angle) {
-                in 45..134 -> Surface.ROTATION_270
-                in 135..224 -> Surface.ROTATION_180
-                in 225..314 -> Surface.ROTATION_90
-                else -> Surface.ROTATION_0
-            }
-            if (finishing == null) updateRotation()
+            if (CameraOptions.acceptSensorOrientation()) orientationChanged(angle)
         }
+    }
+
+    private fun orientationChanged(angle: Int) {
+        if (angle == OrientationEventListener.ORIENTATION_UNKNOWN) return
+        rotation = when (angle) {
+            in 45..134 -> Surface.ROTATION_270
+            in 135..224 -> Surface.ROTATION_180
+            in 225..314 -> Surface.ROTATION_90
+            else -> Surface.ROTATION_0
+        }
+        if (finishing == null) updateRotation()
     }
 
     suspend fun open() {
@@ -110,6 +115,7 @@ class CameraEngine(
             if (status.lastClip == null) publish(status.copy(lastClip = newest))
             provider = instance
             available = library.available(instance.availableCameraInfos)
+            CameraOptions.startOrientation(applyOrientation)
             val lens = available.firstOrNull { it.id == library.currentId() } ?: available.firstOrNull()
             if (lens == null || !bind(lens)) publish(status.copy(error = "Camera is unavailable"))
             orientation.enable()
@@ -153,7 +159,10 @@ class CameraEngine(
             }
         })
         val live = previewBuilder.build().apply { setSurfaceProvider(effect::provideSurface) }
-        val capture = Recorder.Builder().setQualitySelector(QualitySelector.from(lens.quality)).build()
+        val capture = Recorder.Builder()
+            .setVideoCapabilitiesSource(lens.capabilitiesSource)
+            .setQualitySelector(QualitySelector.from(lens.quality))
+            .build()
         val recordingUseCase = VideoCapture.Builder(capture)
             .setTargetRotation(rotation)
             .setMirrorMode(MirrorMode.MIRROR_MODE_ON_FRONT_ONLY)
@@ -343,6 +352,7 @@ class CameraEngine(
         stopped = true
         stopRecording()
         orientation.disable()
+        CameraOptions.stopOrientation(applyOrientation)
         unbind()
     }
 

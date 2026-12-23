@@ -22,8 +22,19 @@ internal sealed interface DirectAttempt {
 
 internal enum class DirectHostGroup { LOST, EMPTY, OCCUPIED }
 
+internal interface DirectPlatform {
+    val wifiEnabled: Boolean
+    fun close()
+    suspend fun establish(pair: Pairing, simulateAbsent: Boolean): DirectAttempt
+    suspend fun resetJoinChannel(pair: Pairing)
+    suspend fun hostGroup(pair: Pairing, address: InetAddress): DirectHostGroup
+    suspend fun recycleEmptyHostGroup(pair: Pairing, onAttempt: () -> Unit): Boolean
+    suspend fun cancelJoin()
+    suspend fun leave(pair: Pairing?)
+}
+
 @SuppressLint("MissingPermission")
-internal class DirectNetwork(private val context: Context, private val event: (String) -> Unit) {
+internal class DirectNetwork(private val context: Context, private val event: (String) -> Unit) : DirectPlatform {
     private val wifi = context.getSystemService(WifiManager::class.java)
     private val manager = context.getSystemService(WifiP2pManager::class.java)
     private var channel: WifiP2pManager.Channel? = null
@@ -34,7 +45,7 @@ internal class DirectNetwork(private val context: Context, private val event: (S
         openChannel()
     }
 
-    val wifiEnabled get() = wifi?.isWifiEnabled == true
+    override val wifiEnabled get() = wifi?.isWifiEnabled == true
 
     private fun openChannel() {
         val generation = ++channelGeneration
@@ -49,13 +60,13 @@ internal class DirectNetwork(private val context: Context, private val event: (S
         lastState = null
     }
 
-    fun close() {
+    override fun close() {
         channelGeneration++
         channel?.close()
         channel = null
     }
 
-    suspend fun establish(pair: Pairing, simulateAbsent: Boolean): DirectAttempt {
+    override suspend fun establish(pair: Pairing, simulateAbsent: Boolean): DirectAttempt {
         val operation = if (pair.host) "Direct host" else "Direct join"
         if (simulateAbsent) {
             leave(pair)
@@ -110,7 +121,7 @@ internal class DirectNetwork(private val context: Context, private val event: (S
         }
     }
 
-    suspend fun resetJoinChannel(pair: Pairing) {
+    override suspend fun resetJoinChannel(pair: Pairing) {
         val observation = observe(pair, "Direct join")
         if (observation.group != Group.ABSENT) {
             event("Direct join recovery skipped group=${observation.group.name.lowercase()}")
@@ -120,7 +131,7 @@ internal class DirectNetwork(private val context: Context, private val event: (S
         event("Direct join recovery channelReady=${channel != null}")
     }
 
-    suspend fun hostGroup(pair: Pairing, address: InetAddress): DirectHostGroup {
+    override suspend fun hostGroup(pair: Pairing, address: InetAddress): DirectHostGroup {
         val observation = observe(pair, "Direct host")
         return when {
             observation.address != address -> DirectHostGroup.LOST
@@ -129,7 +140,7 @@ internal class DirectNetwork(private val context: Context, private val event: (S
         }
     }
 
-    suspend fun recycleEmptyHostGroup(pair: Pairing, onAttempt: () -> Unit): Boolean {
+    override suspend fun recycleEmptyHostGroup(pair: Pairing, onAttempt: () -> Unit): Boolean {
         val current = group()?.value ?: return false
         if (current.networkName != pair.network || !current.isGroupOwner ||
             current.passphrase != pair.password || current.clientList.isNotEmpty()
@@ -195,13 +206,13 @@ internal class DirectNetwork(private val context: Context, private val event: (S
         )
     }
 
-    suspend fun cancelJoin() {
+    override suspend fun cancelJoin() {
         if (action("Direct join cancellation") { ch, cb -> manager.cancelConnect(ch, cb) }) {
             event("Direct join cancellation acknowledged")
         }
     }
 
-    suspend fun leave(pair: Pairing?) {
+    override suspend fun leave(pair: Pairing?) {
         if (pair != null && group()?.value?.networkName == pair.network) {
             action("Direct group removal") { ch, cb -> manager.removeGroup(ch, cb) }
         }

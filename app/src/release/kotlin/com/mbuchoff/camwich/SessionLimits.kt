@@ -8,4 +8,6 @@ internal object SessionLimits {
     fun consumeAbsentJoin() = false
 
     fun keepRecordingFrame() = true
+
+    fun pairingFeedback(event: (String) -> Unit) = Unit
 }

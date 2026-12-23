@@ -5,9 +5,29 @@ import android.graphics.Paint
 import android.graphics.SurfaceTexture
 import android.util.Size
 import android.view.Surface
+import androidx.camera.video.Quality
 
 object CameraFixtures {
     @Volatile var pattern = false
+    internal var orientationConsumer: ((Int) -> Unit)? = null
+    internal var orientation: Int? = null
+    internal var qualityCap: Pair<String, Quality>? = null
+
+    fun setOrientation(angle: Int?) {
+        require(angle == null || angle in 0..359)
+        orientation = angle
+        angle?.let { orientationConsumer?.invoke(it) }
+    }
+
+    fun capLens(id: String, profile: String?) {
+        qualityCap = profile?.let {
+            id to when (it) {
+                "720p" -> Quality.HD
+                "480p" -> Quality.SD
+                else -> error("Expected a 720p or 480p cap")
+            }
+        }
+    }
 }
 
 internal class FrameInput {

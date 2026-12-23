@@ -108,7 +108,7 @@ private fun ReplayPlayer(viewing: ViewingClip, modifier: Modifier) {
     var y by rememberSaveable { mutableFloatStateOf(0f) }
     var ratio by remember { mutableFloatStateOf(16f / 9f) }
     var instantSeek by remember { mutableLongStateOf(0L) }
-    val player = remember(uri) { uri?.let { ExoPlayer.Builder(context).build() } }
+    val player = remember(uri) { uri?.let { replayPlayer(context) } }
     var showingFull by remember(player) { mutableStateOf(instant == null) }
     var renderedVideo by remember(player) { mutableStateOf(false) }
 
@@ -277,9 +277,11 @@ private fun ReplayPlayer(viewing: ViewingClip, modifier: Modifier) {
                 }
             }
             if (picture != null) {
+                val presentation = if (!showingFull) instantFramePresentation(viewing.ref) else Modifier
                 Box(Modifier.matchParentSize().background(Color.Black), contentAlignment = Alignment.Center) {
                     Image(
-                        picture, "Replay frame", Modifier.aspectRatio(picture.width.toFloat() / picture.height).then(transform),
+                        picture, "Replay frame",
+                        Modifier.aspectRatio(picture.width.toFloat() / picture.height).then(transform).then(presentation),
                         contentScale = ContentScale.Fit
                     )
                 }

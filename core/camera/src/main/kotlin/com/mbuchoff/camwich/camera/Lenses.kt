@@ -19,6 +19,8 @@ data class VideoMode(val width: Int, val height: Int, val fps: Int) {
     fun json() = JSONObject().put("w", width).put("h", height).put("fps", fps)
 }
 
+internal data class CameraProfile(val quality: Quality, val size: android.util.Size, val source: Int)
+
 data class Lens(
     val id: String,
     val label: String,
@@ -26,7 +28,8 @@ data class Lens(
     val zoom: Float,
     val mode: VideoMode,
     internal val physicalCamera: String?,
-    internal val quality: Quality
+    internal val quality: Quality,
+    internal val capabilitiesSource: Int = Recorder.VIDEO_CAPABILITIES_SOURCE_CAMCORDER_PROFILE
 ) {
     fun json() = JSONObject().put("id", id).put("label", label).put("zoom", zoom).put("video", mode.json())
 
@@ -56,12 +59,17 @@ internal class Lenses(context: Context) {
             val chars = cameras.getCameraCharacteristics(id)
             val qualities = Recorder.getVideoCapabilities(info).getSupportedQualities(DynamicRange.SDR)
             val quality = listOf(Quality.FHD, Quality.HD, Quality.SD).firstOrNull { it in qualities } ?: continue
-            val size = QualitySelector.getResolution(info, quality) ?: continue
+            val defaultSize = QualitySelector.getResolution(info, quality) ?: continue
             val fpsRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES).orEmpty()
             val fps = fpsRanges.filter { it.lower <= 30 }.maxOfOrNull { minOf(it.upper, 30) } ?: 30
-            val mode = VideoMode(size.width, size.height, fps)
+            fun lens(id: String, label: String, zoom: Float, physicalId: String?): Lens {
+                val profile = CameraOptions.profile(id, info)
+                val size = profile?.size ?: defaultSize
+                return Lens(id, label, back, zoom, VideoMode(size.width, size.height, fps), physicalId,
+                    profile?.quality ?: quality, profile?.source ?: Recorder.VIDEO_CAPABILITIES_SOURCE_CAMCORDER_PROFILE)
+            }
             if (!back) {
-                add(Lens("front", "Front", false, 1f, mode, null, quality))
+                add(lens("front", "Front", 1f, null))
                 continue
             }
             val base = equivalentFocalLength(chars)
@@ -70,7 +78,7 @@ internal class Lenses(context: Context) {
                 equivalentFocalLength(cameras.getCameraCharacteristics(physicalId))?.let { physicalId to it }
             }.sortedBy { it.second }
             if (base == null || physical.isEmpty()) {
-                add(Lens("main", "Back", true, 1f, mode, null, quality))
+                add(lens("main", "Back", 1f, null))
                 continue
             }
             for ((physicalId, focalLength) in physical) {
@@ -81,7 +89,7 @@ internal class Lenses(context: Context) {
                     nominal < 1.5f -> "main" to "Main"
                     else -> "telephoto" to "Telephoto"
                 }
-                add(Lens(lensId, label, true, zoom, mode, physicalId, quality))
+                add(lens(lensId, label, zoom, physicalId))
             }
         }
     }.distinctBy { it.id }
