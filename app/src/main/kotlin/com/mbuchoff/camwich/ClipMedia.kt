@@ -1,6 +1,8 @@
 package com.mbuchoff.camwich
 
 import android.content.Context
+import android.database.StaleDataException
+import android.database.sqlite.SQLiteException
 import android.net.Uri
 import com.mbuchoff.camwich.camera.Clip
 import com.mbuchoff.camwich.camera.ClipLibrary
@@ -42,7 +44,8 @@ internal data class MediaState(
     val clips: List<ListedClip> = emptyList(),
     val thumbnails: Map<ClipRef, ByteArray> = emptyMap(),
     val viewing: ViewingClip? = null,
-    val more: Boolean = false
+    val more: Boolean = false,
+    val pageUnavailable: Boolean = false
 )
 
 internal class ClipMedia(
@@ -65,6 +68,8 @@ internal class ClipMedia(
     private var localMore = false
     private var localPageJob: Job? = null
     private var loadingFirstLocalPage = false
+    private var failedLocalPage: LocalPage? = null
+    private var failedRemoteFirstPage: Boolean? = null
     private var listing = false
     private var initialPage = false
     private var refreshQueued = false
@@ -83,6 +88,7 @@ internal class ClipMedia(
     private var firstFlag = true
     private var promptFrom: RemoteScreen = RemoteScreen.LIVE
     private var replayFrom: RemoteScreen = RemoteScreen.LIVE
+    private data class LocalPage(val before: String?)
 
     fun attach(peer: PeerConnection, partnerId: String, isCamera: Boolean) {
         if (peerId != null && peerId != partnerId) resetSelection()
@@ -248,7 +254,7 @@ internal class ClipMedia(
     }
 
     fun nextPage() {
-        if (currentState.value.screen != RemoteScreen.CLIPS) return
+        if (currentState.value.screen != RemoteScreen.CLIPS || currentState.value.pageUnavailable) return
         val localFrontier = localClips.lastOrNull().takeIf { localMore }
         val remoteFrontier = remoteClips.lastOrNull().takeIf { remoteMore && connection != null }
         if (remoteFrontier != null && (localFrontier == null || CLIP_ORDER.compare(remoteFrontier, localFrontier) <= 0)) {
@@ -258,15 +264,25 @@ internal class ClipMedia(
         }
     }
 
+    fun retryPages() {
+        if (currentState.value.screen != RemoteScreen.CLIPS) return
+        if (localPageJob?.isActive != true) failedLocalPage?.let { loadLocalPage(it.before) }
+        if (!listing) failedRemoteFirstPage?.let { fetchList(first = it) }
+    }
+
     private fun loadLocalPage(after: String?) {
         loadingFirstLocalPage = after == null && localClips.isEmpty()
         if (loadingFirstLocalPage) catalog()
         localPageJob = scope.launch {
-            val page = withContext(Dispatchers.IO) { readMedia { localPage(after) }.orEmpty() }
+            val page = withContext(Dispatchers.IO) { readPage(after, PAGE_SIZE + 1) }
             loadingFirstLocalPage = false
-            localMore = page.size > PAGE_SIZE
-            val prefix = if (after == null) emptyList() else localClips
-            localClips = (prefix + page.take(PAGE_SIZE)).distinctBy(ListedClip::ref)
+            failedLocalPage = if (page == null) LocalPage(after) else null
+            if (page != null) {
+                localMore = page.size > PAGE_SIZE
+                val prefix = if (after == null) emptyList() else localClips
+                val listed = page.take(PAGE_SIZE).map { ListedClip(ClipRef(localId, it.id), it) }
+                localClips = (prefix + listed).distinctBy(ListedClip::ref)
+            }
             catalog()
         }
     }
@@ -295,12 +311,18 @@ internal class ClipMedia(
         val prefix = if (loadingFirstLocalPage || remotePending && remoteClips.isEmpty()) emptyList()
             else if (frontier == null) merged else merged.takeWhile { CLIP_ORDER.compare(it, frontier) <= 0 }
         currentState.update { media ->
-            media.copy(clips = prefix, more = localMore || remotePending)
+            media.copy(clips = prefix, more = localMore || remotePending,
+                pageUnavailable = failedLocalPage != null || connection != null && failedRemoteFirstPage != null)
         }
     }
 
-    private fun localPage(before: String?) =
-        library.page(before, PAGE_SIZE + 1).map { ListedClip(ClipRef(localId, it.id), it) }
+    private fun readPage(before: String?, limit: Int): List<Clip>? = try {
+        readMedia { ClipInput.page(library, before, limit) }
+    } catch (_: SQLiteException) {
+        null
+    } catch (_: StaleDataException) {
+        null
+    }
 
     private fun fetchList(first: Boolean) {
         val link = connection ?: return
@@ -318,6 +340,13 @@ internal class ClipMedia(
     private fun list(packet: Wire.Packet) {
         val owner = peerId ?: return
         val contents = packet.json()
+        if (contents.optBoolean("unavailable")) {
+            failedRemoteFirstPage = initialPage
+            listing = false
+            catalog()
+            return
+        }
+        failedRemoteFirstPage = null
         val page = contents.getJSONArray("clips")
         val prefix = if (initialPage) emptyList() else remoteClips
         val previous = prefix.lastOrNull()?.ref?.id
@@ -340,11 +369,12 @@ internal class ClipMedia(
         val limit = query.getInt("limit").also { require(it in 1..200) }
         val before = if (query.isNull("before")) null else query.getString("before")
         cameraWork?.launch {
-            val clips = withContext(Dispatchers.IO) { readMedia { library.page(before, limit + 1) }.orEmpty() }
+            val clips = withContext(Dispatchers.IO) { readPage(before, limit + 1) }
             if (connection !== link || !camera) return@launch
             val response = JSONObject()
-                .put("clips", JSONArray().apply { clips.take(limit).forEach { put(it.json()) } })
-                .put("more", clips.size > limit)
+                .put("clips", JSONArray().apply { clips?.take(limit)?.forEach { put(it.json()) } })
+                .put("more", clips != null && clips.size > limit)
+            if (clips == null) response.put("unavailable", true)
             try {
                 link.sendClip(Wire.packet(Wire.Type.CLIPS, response))
             } catch (_: kotlinx.coroutines.channels.ClosedSendChannelException) {
@@ -505,6 +535,8 @@ internal class ClipMedia(
         localClips = emptyList()
         localPageJob?.cancel()
         loadingFirstLocalPage = false
+        failedLocalPage = null
+        failedRemoteFirstPage = null
         pendingThumbnails.clear()
         remoteMore = false
         localMore = false
@@ -527,7 +559,9 @@ internal class ClipMedia(
     companion object {
         private const val PAGE_SIZE = 100
         private const val MAX_THUMBNAILS = 48
-        private val CLIP_ORDER = compareByDescending<ListedClip> { it.clip.time }
+        private val CLIP_ORDER = compareByDescending<ListedClip> {
+            it.clip.id.substringBefore('-', "").toLongOrNull() ?: it.clip.time
+        }
             .thenByDescending { it.clip.id.substringAfterLast('-').toLongOrNull() ?: 0 }
             .thenByDescending { it.clip.id }.thenBy { it.ref.phoneId }
     }

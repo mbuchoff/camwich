@@ -48,6 +48,10 @@ internal object LocalFixtureControl {
                 ClipInput.failNextRead = true
                 "ok"
             }
+            "virtual-fail-clip-page" -> {
+                ClipInput.unavailablePage.set(intent.getStringExtra("before").orEmpty())
+                "ok"
+            }
             "virtual-storage-full" -> {
                 CameraFixtures.storageFull = true
                 "ok"

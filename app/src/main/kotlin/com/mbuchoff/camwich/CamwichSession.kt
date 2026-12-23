@@ -437,6 +437,7 @@ class CamwichSession : LifecycleService() {
     internal fun openLatestClip() = media?.showRecent()
     internal fun selectClip(ref: ClipRef) = media?.select(ref)
     internal fun nextClips() = media?.nextPage()
+    internal fun retryClips() = media?.retryPages()
     internal suspend fun availableOffline(ref: ClipRef) = media?.availableOffline(ref) == true
     internal fun savedClipUri(id: String) = clips?.uri(id)
     internal fun closeConnection() = connected?.close()
@@ -447,6 +448,7 @@ class CamwichSession : LifecycleService() {
     internal fun leaveMedia() = media?.leave(state.value.linked)
 
     internal fun action(action: String, lens: String? = null, zoom: Float? = null, finalZoom: Boolean = false) {
+        val pressedAt = System.currentTimeMillis()
         scope.launch {
             val current = state.value
             val command = JSONObject().put("do", action)
@@ -455,7 +457,7 @@ class CamwichSession : LifecycleService() {
             val result = when {
                 action == "swap" && (current.recording || localRecording()) -> CommandResult("Stop recording before swapping")
                 action == "swap" || current.role == Role.REMOTE -> commands.send(action, lens, zoom, finalZoom)
-                else -> runCommand(command)
+                else -> runCommand(command, pressedAt)
             }
             if (result.error != null) commandFailure(result.error)
             if (action == "stop" && current.role == Role.REMOTE && result.error == null) {
@@ -465,7 +467,7 @@ class CamwichSession : LifecycleService() {
         }
     }
 
-    private suspend fun runCommand(body: JSONObject): CommandResult {
+    private suspend fun runCommand(body: JSONObject, requestedAt: Long): CommandResult {
         val action = body.getString("do")
         val engine = camera
         if (action == "swap") {
@@ -480,7 +482,7 @@ class CamwichSession : LifecycleService() {
                 stopReason != null -> "Camwich is closing"
                 commands.swapping -> "Wait for Swap before recording"
                 engine == null -> "Camera is unavailable"
-                else -> engine.startRecording()
+                else -> engine.startRecording(requestedAt)
             })
             "stop" -> {
                 if (engine?.isRecording() == true) {
@@ -569,8 +571,11 @@ class CamwichSession : LifecycleService() {
     private suspend fun receive(connection: PeerConnection, packet: Wire.Packet) {
         if (connection !== connected) return
         when (packet.type) {
-            Wire.Type.COMMAND -> scope.launch {
-                runCatching { commands.receive(connection, packet) }.onFailure { connection.close() }
+            Wire.Type.COMMAND -> {
+                val receivedAt = System.currentTimeMillis()
+                scope.launch {
+                    runCatching { commands.receive(connection, packet, receivedAt) }.onFailure { connection.close() }
+                }
             }
             // Apply a confirmed Swap before the packet after its answer is read.
             Wire.Type.ANSWER -> commands.receive(connection, packet) { clip -> replayReceipt("answer", clip, log::write) }

@@ -285,7 +285,7 @@ class CameraEngine(
     }
 
     @SuppressLint("MissingPermission")
-    suspend fun startRecording(): String? = withContext(NonCancellable) {
+    suspend fun startRecording(requestedAt: Long): String? = withContext(NonCancellable) {
         if (finishing != null) return@withContext null
         val capture = recorder ?: return@withContext "Camera is unavailable"
         if (!status.ready || stopped) return@withContext "Camera is unavailable"
@@ -297,7 +297,7 @@ class CameraEngine(
         try {
             CameraOptions.recordingStage("preparation")
             val output = withContext(Dispatchers.IO) {
-                if (CameraOptions.freeBytes(clips) < MIN_FREE) null else clips.begin()
+                if (CameraOptions.freeBytes(clips) < MIN_FREE) null else clips.begin(requestedAt)
             }
             if (output == null) {
                 finishing = null

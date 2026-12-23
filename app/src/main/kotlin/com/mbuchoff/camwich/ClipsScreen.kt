@@ -33,14 +33,18 @@ import java.util.Date
 internal fun ClipsScreen(session: SessionState, media: MediaState, modifier: Modifier) {
     Column(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
         MediaHeader("Clips", session, media)
-        if (media.clips.isEmpty()) Text(if (session.linked) "No saved clips" else "Clips will be available when reconnected")
+        if (media.pageUnavailable) {
+            TextButton(onClick = { CamwichSession.active?.retryClips() }) { Text("Retry loading clips") }
+        } else if (media.clips.isEmpty()) {
+            Text(if (session.linked) "No saved clips" else "Clips will be available when reconnected")
+        }
         LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             itemsIndexed(media.clips, key = { _, item -> "${item.ref.phoneId}:${item.ref.id}" }) { index, item ->
                 LaunchedEffect(item.ref, session.linked) { CamwichSession.active?.thumbnail(item.ref) }
                 val accessible by produceState(false, item.ref, session.linked) {
                     value = session.linked || CamwichSession.active?.availableOffline(item.ref) == true
                 }
-                if (index + 5 >= media.clips.size && media.more) {
+                if (index + 5 >= media.clips.size && media.more && !media.pageUnavailable) {
                     LaunchedEffect(media.clips.size) { CamwichSession.active?.nextClips() }
                 }
                 Surface(

@@ -1,7 +1,10 @@
+@file:Suppress("DEPRECATION") // requestNetworkInfo still exposes the Wi-Fi Direct negotiation state.
+
 package com.mbuchoff.camwich.link
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.net.NetworkInfo
 import android.net.wifi.WifiManager
 import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pGroup
@@ -40,13 +43,13 @@ internal class DirectNetwork(private val context: Context, private val event: (S
     private var channel: WifiP2pManager.Channel? = null
     private var channelGeneration = 0
     private var lastState: String? = null
-    private var joinOutstanding = false
+    private val join = DirectJoinCallbacks()
 
     init {
         openChannel()
     }
 
-    override val wifiEnabled get() = (wifi?.isWifiEnabled == true).also { if (!it) joinOutstanding = false }
+    override val wifiEnabled get() = (wifi?.isWifiEnabled == true).also { if (!it) join.resolved() }
 
     private fun openChannel() {
         val generation = ++channelGeneration
@@ -71,38 +74,43 @@ internal class DirectNetwork(private val context: Context, private val event: (S
         val operation = if (pair.host) "Direct host" else "Direct join"
         val initial = observe(pair, operation)
         initial.address?.let {
-            if (!pair.host) joinOutstanding = false
+            if (!pair.host) join.resolved()
             return DirectAttempt.Ready(it)
         }
         if (initial.group == Group.MATCHING) {
             val address = awaitDirectGroupAddress { observe(pair, operation).progress }
             if (address != null) {
-                if (!pair.host) joinOutstanding = false
+                if (!pair.host) join.resolved()
                 return DirectAttempt.Ready(address)
             }
             return DirectAttempt.Retry
         }
         if (initial.group != Group.ABSENT) return DirectAttempt.Retry
-        if (!pair.host && joinOutstanding) {
-            cancelJoin()
-            return if (joinOutstanding) DirectAttempt.GroupAbsentTimeout else DirectAttempt.Retry
+        if (!pair.host && join.outstanding) {
+            val ch = channel
+            if (ch != null) {
+                // Android can have no group while it is still negotiating. Its network state
+                // becomes IDLE when that negotiation ends, even if cancel never replied.
+                join.reconcileAbsentGroup { reply ->
+                    manager.requestNetworkInfo(ch) { reply(it?.detailedState == NetworkInfo.DetailedState.IDLE) }
+                }
+            }
+            if (!join.outstanding) event("Direct join idle with no group")
+            return if (join.outstanding) DirectAttempt.GroupAbsentTimeout else DirectAttempt.Retry
         }
 
         // The credentials exchanged by NFC let the joiner skip the system peer picker and confirmation.
         val config = WifiP2pConfig.Builder().setNetworkName(pair.network).setPassphrase(pair.password).build()
         event("$operation requested")
-        val success = action(operation) { ch, cb ->
+        val await = if (pair.host) ::awaitDirectAction else join::connect
+        val success = action(operation, await) { ch, cb ->
             if (pair.host) {
                 manager.createGroup(ch, config, cb)
             } else {
-                joinOutstanding = true
                 manager.connect(ch, config, cb)
             }
         }
-        if (!success) {
-            event("$operation refused")
-            return DirectAttempt.Retry
-        }
+        if (!success) return DirectAttempt.Retry
         var sawOnlyAbsentGroup = initial.group != Group.MATCHING
         var lastGroup: Group? = null
         val established = awaitDirectGroupAddress(
@@ -115,7 +123,7 @@ internal class DirectNetwork(private val context: Context, private val event: (S
             }
         )
         if (established != null) {
-            if (!pair.host) joinOutstanding = false
+            if (!pair.host) join.resolved()
             event("$operation group ready")
             return DirectAttempt.Ready(established)
         }
@@ -214,8 +222,9 @@ internal class DirectNetwork(private val context: Context, private val event: (S
     }
 
     override suspend fun cancelJoin() {
-        if (joinOutstanding && action("Direct join cancellation") { ch, cb -> manager.cancelConnect(ch, cb) }) {
-            joinOutstanding = false
+        if (join.outstanding &&
+            action("Direct join cancellation", join::cancel) { ch, cb -> manager.cancelConnect(ch, cb) }
+        ) {
             event("Direct join cancellation acknowledged")
         }
     }
@@ -242,6 +251,7 @@ internal class DirectNetwork(private val context: Context, private val event: (S
 
     private suspend fun action(
         operation: String,
+        await: suspend (DirectAction) -> DirectActionReply? = ::awaitDirectAction,
         call: (WifiP2pManager.Channel, WifiP2pManager.ActionListener) -> Unit
     ): Boolean {
         val ch = channel
@@ -249,13 +259,11 @@ internal class DirectNetwork(private val context: Context, private val event: (S
             event("$operation callback channel unavailable")
             return false
         }
-        val outcome = withTimeoutOrNull(1_500) {
-            suspendCancellableCoroutine { continuation ->
-                call(ch, object : WifiP2pManager.ActionListener {
-                    override fun onSuccess() = continuation.resume(ActionResult())
-                    override fun onFailure(reason: Int) = continuation.resume(ActionResult(reason))
-                })
-            }
+        val outcome = await { reply ->
+            call(ch, object : WifiP2pManager.ActionListener {
+                override fun onSuccess() = reply(DirectActionReply())
+                override fun onFailure(reason: Int) = reply(DirectActionReply(reason))
+            })
         }
         if (outcome == null) {
             event("$operation callback timed out")
@@ -280,5 +288,4 @@ internal class DirectNetwork(private val context: Context, private val event: (S
         val address get() = progress.address
     }
     private class GroupReply(val value: WifiP2pGroup?)
-    private class ActionResult(val failure: Int? = null)
 }

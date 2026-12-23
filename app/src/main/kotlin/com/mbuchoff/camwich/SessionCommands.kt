@@ -14,7 +14,7 @@ import org.json.JSONObject
 internal class SessionCommands(
     private val currentPair: () -> Pairing?,
     private val applySwap: suspend (Pairing) -> CommandResult,
-    private val runLocal: suspend (JSONObject) -> CommandResult,
+    private val runLocal: suspend (JSONObject, Long) -> CommandResult,
     private val failure: (String) -> Unit,
     private val nowMs: () -> Long = SystemClock::elapsedRealtime,
     private val reconcile: (ControlChannel) -> Unit = {}
@@ -95,7 +95,12 @@ internal class SessionCommands(
         }
     }
 
-    suspend fun receive(connection: ControlChannel, packet: Wire.Packet, stopConfirmed: (String) -> Unit = {}) {
+    suspend fun receive(
+        connection: ControlChannel,
+        packet: Wire.Packet,
+        receivedAt: Long = System.currentTimeMillis(),
+        stopConfirmed: (String) -> Unit = {}
+    ) {
         val body = packet.json()
         val commandId = body.getLong("id")
         require(commandId > 0)
@@ -112,7 +117,7 @@ internal class SessionCommands(
                     return@withLock
                 }
                 highestReceived = commandId
-                val result = runLocal(body)
+                val result = runLocal(body, receivedAt)
                 if (peer !== connection) return@withLock
                 val answer = JSONObject().put("id", commandId).put("ok", result.error == null)
                 result.error?.let { answer.put("error", it) }

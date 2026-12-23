@@ -19,7 +19,7 @@ class SwapCommandsTest {
     fun `disconnect reports lost connection for pending REC and unconfirmed STOP`() = runBlocking {
         val failures = mutableListOf<String>()
         val link = ControlChannel { true }
-        val commands = SessionCommands({ null }, { error("Unexpected Swap") }, { error("Unexpected incoming command") }, failures::add)
+        val commands = SessionCommands({ null }, { error("Unexpected Swap") }, { _, _ -> error("Unexpected incoming command") }, failures::add)
         commands.open(link)
         val stop = async(Dispatchers.Unconfined) { commands.send("stop") }
         val record = async(Dispatchers.Unconfined) { commands.send("rec") }
@@ -34,7 +34,7 @@ class SwapCommandsTest {
     fun `the phone becoming remote sends its Swap answer before requesting clips`() = runBlocking {
         val packets = mutableListOf<Wire.Packet>()
         val link = ControlChannel { packets.add(it) }
-        val commands = SessionCommands({ null }, { error("Unexpected outgoing Swap") }, {
+        val commands = SessionCommands({ null }, { error("Unexpected outgoing Swap") }, { _, _ ->
             CommandResult(afterReply = { link.sendControl(Wire.packet(Wire.Type.LIST, JSONObject())) })
         }, { error(it) })
         commands.open(link)
@@ -56,7 +56,7 @@ class SwapCommandsTest {
         val commands = SessionCommands({ original }, {
             role = it.role.other()
             CommandResult()
-        }, { error("Unexpected incoming command") }, { error(it) })
+        }, { _, _ -> error("Unexpected incoming command") }, { error(it) })
         commands.open(link)
         val sending = async(start = CoroutineStart.UNDISPATCHED) { commands.send("swap") }
         val id = outgoing.single().json().getLong("id")

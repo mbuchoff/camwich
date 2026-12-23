@@ -2,7 +2,7 @@
 """Drive an emulator's real Camwich session through the debug loopback peer."""
 import argparse
 import base64
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 import re
@@ -621,6 +621,130 @@ def catalog(dev):
         dev.shell("rm", "-f", target)
 
 
+def catalog_retry(dev):
+    dev.launch()
+    target = f"/sdcard/Android/data/{PACKAGE}/files/catalog-fixture.mp4"
+    dev.adb("push", str(fixture_clip(dev.output)), target)
+    seeded = []
+    try:
+        seeded = dev.data("virtual-seed-clips", count=2)
+        dev.tap(reader=False)
+        dev.link()
+
+        def page(before):
+            dev.send("LIST", dict(before=before, limit=1))
+            return dev.outgoing("CLIPS")["body"]
+
+        first = page(None)
+        cursor = first["clips"][0]["id"]
+        assert first["more"] and cursor == seeded[-1], first
+        dev.hook("virtual-fail-clip-page", before=cursor)
+        unavailable = page(cursor)
+        assert unavailable.get("unavailable") is True, unavailable
+        second = page(cursor)
+        assert second["clips"][0]["id"] == seeded[0] and not second.get("unavailable"), second
+        exhausted = page("0-0")
+        assert exhausted == {"clips": [], "more": False}, exhausted
+
+        dev.launch()
+        dev.tap()
+        dev.link()
+        dev.outgoing("LIST")
+        timestamp = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+        remote_cursor = f"{int(time.time() + 86_400) * 1000}-1"
+        first_clip = dict(id=remote_cursor, time=timestamp, durMs=1000, bytes=100, phone=PEER)
+        dev.send("CLIPS", dict(clips=[first_clip], more=True))
+        dev.tap_text("Clips")
+        wait("first remote clip", lambda: any(row["id"] == remote_cursor for row in dev.state()["clips"]))
+        dev.hook("virtual-next-page")
+        assert dev.outgoing("LIST")["body"]["before"] == remote_cursor
+        dev.send("CLIPS", unavailable)
+        wait("catalog retry appears", lambda: "Retry loading clips" in dev.hierarchy())
+        before_retry = dev.state()["clips"]
+        assert before_retry[0]["id"] == remote_cursor, before_retry
+        dev.tap_text("Retry loading clips")
+        assert dev.outgoing("LIST")["body"]["before"] == remote_cursor
+        dev.send("CLIPS", exhausted)
+        final = wait("successful page exhausts the catalog", lambda: (state if not (state := dev.state())["more"] else None))
+        assert all(row in final["clips"] for row in before_retry)
+        assert "Retry loading clips" not in dev.hierarchy()
+
+        dev.tap_text("Back")
+        dev.hook("virtual-fail-clip-page")
+        dev.tap_text("Clips")
+        wait("local first-page retry appears", lambda: "Retry loading clips" in dev.hierarchy())
+        assert dev.state()["clips"] == final["clips"]
+        dev.tap_text("Retry loading clips")
+        wait("local first-page retry succeeds", lambda: "Retry loading clips" not in dev.hierarchy())
+        assert dev.state()["clips"] == final["clips"]
+        print("PASS failed camera query retains the prior page and retries its exact cursor before exhaustion", flush=True)
+    finally:
+        for clip_id in seeded:
+            dev.hook("delete-test-clip", clip=clip_id)
+        dev.shell("rm", "-f", target)
+
+
+def catalog_recorded_time(dev):
+    def clock():
+        return int(dev.shell("date", "+%s%3N"))
+
+    def launch_camera():
+        dev.launch()
+        dev.tap(reader=False)
+        dev.link()
+        wait("Camera ready", lambda: "ready=true" in dev.hook("state"))
+
+    def find_clip(clip_id):
+        dev.send("LIST", dict(before=None, limit=10))
+        clips = dev.outgoing("CLIPS")["body"]["clips"]
+        return next(row for row in clips if row["id"] == clip_id)
+
+    saved = []
+    evidence = {}
+    try:
+        launch_camera()
+        for action, rec_id in (("local", 0), ("remote", 2)):
+            dev.hook("virtual-recording-hold", stage="preparation")
+            try:
+                earliest = clock()
+                if action == "local":
+                    dev.hook("rec")
+                else:
+                    dev.send("COMMAND", dict(id=rec_id, do="rec"))
+                wait("preparation hold", lambda: dev.hook("virtual-recording-held") == "true")
+                latest = clock()
+                time.sleep(3)
+                released = clock()
+            finally:
+                dev.hook("virtual-recording-release")
+            wait("recording active", lambda: dev.state()["rec"])
+            time.sleep(0.8)
+            stop_id = rec_id + 1
+            dev.send("COMMAND", dict(id=stop_id, do="stop"))
+            result = dev.outgoing("ANSWER", lambda row: row["id"] == stop_id)["body"]
+            assert result["ok"], result
+            clip_id = result["clip"]
+            saved.append(clip_id)
+            clip = find_clip(clip_id)
+            measured = round(datetime.fromisoformat(clip["time"]).timestamp() * 1000)
+            evidence[action] = dict(earliest=earliest, latest=latest, released=released, recordedAt=measured, clip=clip_id)
+            assert earliest <= measured <= latest, evidence[action]
+            assert int(clip_id.split("-")[0]) >= released // 1000 * 1000, evidence[action]
+
+        launch_camera()
+        dev.send("LIST", dict(before=None, limit=10))
+        listed = {row["id"]: row for row in dev.outgoing("CLIPS")["body"]["clips"]}
+        for trial in evidence.values():
+            restarted = listed[trial["clip"]]["time"]
+            trial["afterRestart"] = round(datetime.fromisoformat(restarted).timestamp() * 1000)
+            assert trial["afterRestart"] == trial["recordedAt"], trial
+        print("PASS both REC entry points retain the Camera clock through preparation and process restart", flush=True)
+    finally:
+        (dev.output / "catalog-recorded-time.json").write_text(json.dumps(evidence, indent=2) + "\n")
+        for clip_id in saved:
+            dev.hook("delete-test-clip", clip=clip_id)
+
+
 def retaps(dev, baseline):
     dev.launch()
     dev.hook("virtual-group-hold")
@@ -824,7 +948,7 @@ def main():
     parser.add_argument("--apk", type=Path)
     parser.add_argument("--tap-history", type=Path, help="Optional historical prompt tap trace from the acceptance plan")
     cases = ("replay", "failed-save", "capture-recovery", "storage-identity", "media-failure", "bind-recovery", "swap", "partner",
-             "forget", "catalog", "media-interruption", "retap", "lens", "audio")
+             "forget", "catalog", "catalog-retry", "catalog-recorded-time", "media-interruption", "retap", "lens", "audio")
     parser.add_argument("--cases", nargs="+", default=cases, choices=cases)
     args = parser.parse_args()
     if not re.fullmatch(r"emulator-\d+", args.serial):
@@ -862,6 +986,10 @@ def main():
                 forget_pairing(dev)
             elif case == "catalog":
                 catalog(dev)
+            elif case == "catalog-retry":
+                catalog_retry(dev)
+            elif case == "catalog-recorded-time":
+                catalog_recorded_time(dev)
             elif case == "media-interruption":
                 media_interruption(dev)
             elif case == "retap":

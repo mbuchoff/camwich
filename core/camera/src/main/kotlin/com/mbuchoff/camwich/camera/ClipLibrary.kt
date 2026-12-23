@@ -14,6 +14,7 @@ import android.provider.MediaStore
 import android.util.Size
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.text.SimpleDateFormat
 import java.time.Instant
 import java.time.OffsetDateTime
@@ -49,14 +50,17 @@ class ClipLibrary(private val context: Context, private val phoneName: String) {
 
     class RecordingTarget(val uri: Uri, val descriptor: ParcelFileDescriptor)
 
-    fun begin(time: Long = System.currentTimeMillis()): RecordingTarget = synchronized(activeRecordings) {
+    fun begin(requestedAt: Long? = null): RecordingTarget = synchronized(activeRecordings) {
         recover()
+        val time = requestedAt ?: System.currentTimeMillis()
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.ROOT).format(Date(time))
         val values = ContentValues().apply {
             put(MediaStore.Video.Media.DISPLAY_NAME, "camwich_$stamp.mp4")
             put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
             put(MediaStore.Video.Media.RELATIVE_PATH, PATH)
             put(MediaStore.Video.Media.DATE_TAKEN, time)
+            // The video scanner derives DATE_TAKEN from the file and leaves DESCRIPTION intact.
+            requestedAt?.let { put(MediaStore.Video.Media.DESCRIPTION, "$RECORDING_TIME_PREFIX$it") }
             put(MediaStore.Video.Media.IS_PENDING, 1)
         }
         val uri = checkNotNull(resolver.insert(collection, values)) { "Could not create the recording" }
@@ -78,13 +82,16 @@ class ClipLibrary(private val context: Context, private val phoneName: String) {
                 return@synchronized null
             }
             val id = ContentUris.parseId(target.uri)
-            val created = resolver.query(target.uri, arrayOf(MediaStore.Video.Media.DATE_ADDED), null, null, null)
-                ?.use { if (it.moveToFirst()) it.getLong(0) else null }
-            val time = checkNotNull(created) * 1_000
+            val dates = resolver.query(target.uri, DATE_COLUMNS, null, null, null)?.use {
+                if (!it.moveToFirst()) return@use null
+                val added = it.getLong(0) * 1_000
+                added to recordingTime(it.getLong(1), it.getString(2), added)
+            }
+            val (added, time) = checkNotNull(dates)
             val values = ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }
             check(resolver.update(target.uri, values, null, null) == 1) { "Could not publish the recording" }
             val bytes = runCatching { resolver.openAssetFileDescriptor(target.uri, "r")?.use { it.length } }.getOrNull() ?: 0
-            Clip(clipId(time, id), time, durationMs, bytes, phoneName)
+            Clip(clipId(added, id), time, durationMs, bytes, phoneName)
         } finally {
             activeRecordings.remove(target.uri)
         }
@@ -111,7 +118,7 @@ class ClipLibrary(private val context: Context, private val phoneName: String) {
         require(limit in 1..201)
         val position = before?.let(::parseId)
         require(before == null || position != null)
-        // The scanner may rewrite DATE_TAKEN from MP4 metadata after publication.
+        // Keep the cursor independent of the displayed recording time, even after its row is deleted.
         val time = MediaStore.Video.Media.DATE_ADDED
         val id = MediaStore.Video.Media._ID
         val where = buildString {
@@ -121,7 +128,7 @@ class ClipLibrary(private val context: Context, private val phoneName: String) {
         }
         val arguments = mutableListOf(PATH, context.packageName)
         if (position != null) arguments.addAll(listOf((position.first / 1_000).toString(), (position.first / 1_000).toString(), position.second.toString()))
-        val columns = arrayOf(id, time, MediaStore.Video.Media.DURATION, MediaStore.Video.Media.SIZE)
+        val columns = DATE_COLUMNS + arrayOf(id, MediaStore.Video.Media.DURATION, MediaStore.Video.Media.SIZE)
         val query = Bundle().apply {
             putString("android:query-arg-sql-selection", where)
             putStringArray("android:query-arg-sql-selection-args", arguments.toTypedArray())
@@ -131,11 +138,12 @@ class ClipLibrary(private val context: Context, private val phoneName: String) {
         return resolver.query(collection, columns, query, null)?.use { cursor ->
             buildList {
                 while (size < limit && cursor.moveToNext()) {
-                    val timestamp = cursor.getLong(1) * 1_000
-                    add(Clip(clipId(timestamp, cursor.getLong(0)), timestamp, cursor.getLong(2), cursor.getLong(3), phoneName))
+                    val added = cursor.getLong(0) * 1_000
+                    val time = recordingTime(cursor.getLong(1), cursor.getString(2), added)
+                    add(Clip(clipId(added, cursor.getLong(3)), time, cursor.getLong(4), cursor.getLong(5), phoneName))
                 }
             }
-        }.orEmpty()
+        } ?: throw IOException("Clip catalog unavailable")
     }
 
     fun uri(id: String): Uri? {
@@ -167,7 +175,19 @@ class ClipLibrary(private val context: Context, private val phoneName: String) {
     private companion object {
         private const val PATH = "Movies/Camwich/"
         private const val OWNED_PATH = "${MediaStore.Video.Media.RELATIVE_PATH} = ? AND ${MediaStore.Video.Media.OWNER_PACKAGE_NAME} = ?"
+        private const val RECORDING_TIME_PREFIX = "camwich:rec-time:"
+        private val DATE_COLUMNS = arrayOf(
+            MediaStore.Video.Media.DATE_ADDED,
+            MediaStore.Video.Media.DATE_MODIFIED,
+            MediaStore.Video.Media.DESCRIPTION
+        )
         private val activeRecordings = mutableSetOf<Uri>()
+
+        fun recordingTime(modifiedSeconds: Long, description: String?, added: Long): Long =
+            description?.takeIf { it.startsWith(RECORDING_TIME_PREFIX) }
+                ?.removePrefix(RECORDING_TIME_PREFIX)?.toLongOrNull()?.takeIf { it >= 0 }
+                ?: modifiedSeconds.takeIf { it > 0 }?.times(1_000)
+                ?: added
 
         fun clipId(time: Long, row: Long) = "$time-$row"
 
