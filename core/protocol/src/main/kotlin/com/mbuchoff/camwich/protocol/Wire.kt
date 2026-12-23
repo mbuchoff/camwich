@@ -7,7 +7,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 object Wire {
-    const val VERSION = 1
+    const val VERSION = 2
     const val PORT = 8765
     const val MAX_PAYLOAD = 256 * 1024
     const val MAX_CLIP_CHUNK = 64 * 1024

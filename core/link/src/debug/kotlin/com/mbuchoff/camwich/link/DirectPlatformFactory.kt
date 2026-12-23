@@ -6,9 +6,10 @@ import com.mbuchoff.camwich.pairing.Pairing
 import kotlinx.coroutines.CompletableDeferred
 import org.json.JSONObject
 import java.net.InetAddress
+import java.util.concurrent.atomic.AtomicInteger
 
 internal fun directPlatform(context: Context, event: (String) -> Unit): DirectPlatform =
-    if (LocalDirectFixture.enabled) LocalDirectNetwork(event) else DirectNetwork(context, event)
+    if (LocalDirectFixture.enabled) LocalDirectNetwork(event) else DebugDirectNetwork(DirectNetwork(context, event), event)
 
 internal fun directNow(): Long = LocalDirectFixture.clock ?: SystemClock.elapsedRealtime()
 
@@ -16,6 +17,7 @@ object LocalDirectFixture {
     // Enable before starting the foreground service. Only Android's group discovery is replaced.
     var enabled = false
     var clock: Long? = null
+    val absentJoinAttempts = AtomicInteger()
     private var gate: CompletableDeferred<Unit>? = null
     private var inFlight = 0
     private var maximum = 0
@@ -65,7 +67,7 @@ object LocalDirectFixture {
 private class LocalDirectNetwork(private val event: (String) -> Unit) : DirectPlatform {
     override val wifiEnabled = true
 
-    override suspend fun establish(pair: Pairing, simulateAbsent: Boolean): DirectAttempt {
+    override suspend fun establish(pair: Pairing): DirectAttempt {
         event("Local group requested host=${pair.host} elapsedMs=${directNow()}")
         val result = LocalDirectFixture.group()
         event("Local group ready host=${pair.host} elapsedMs=${directNow()}")
@@ -82,4 +84,17 @@ private class LocalDirectNetwork(private val event: (String) -> Unit) : DirectPl
     override suspend fun recycleEmptyHostGroup(pair: Pairing, onAttempt: () -> Unit) = false
     override suspend fun leave(pair: Pairing?) = Unit
     override fun close() = Unit
+}
+
+private class DebugDirectNetwork(private val platform: DirectPlatform, private val event: (String) -> Unit) : DirectPlatform by platform {
+    override suspend fun establish(pair: Pairing): DirectAttempt {
+        if (pair.host || LocalDirectFixture.absentJoinAttempts.getAndUpdate { (it - 1).coerceAtLeast(0) } == 0) {
+            return platform.establish(pair)
+        }
+        platform.leave(pair)
+        event("Direct join simulated absent group")
+        awaitDirectGroupAddress { DirectGroupProgress(null, matchingJoiner = false) }
+        event("Direct join timed out")
+        return DirectAttempt.GroupAbsentTimeout
+    }
 }

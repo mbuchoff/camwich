@@ -32,8 +32,7 @@ class DirectLink(
     private val onPacket: suspend (PeerConnection, Wire.Packet) -> Unit,
     private val onDisconnected: (PeerConnection) -> Unit,
     private val onPreviewCounts: (second: Long, sent: Int, received: Int) -> Unit,
-    private val event: (String) -> Unit,
-    private val simulateAbsentJoin: () -> Boolean = { false }
+    private val event: (String) -> Unit
 ) {
     private val network = directPlatform(context, event)
     private val change = Mutex()
@@ -72,7 +71,7 @@ class DirectLink(
                     val enabled = network.wifiEnabled
                     onWaiting(enabled)
                     val attempt = if (enabled) {
-                        network.establish(pair, simulateAbsent = !pair.host && simulateAbsentJoin())
+                        network.establish(pair)
                     } else {
                         DirectAttempt.Retry
                     }
@@ -101,11 +100,17 @@ class DirectLink(
         true
     }
 
-    suspend fun close() = change.withLock {
-        stopAttempt()
-        network.leave(current)
-        current = null
-        network.close()
+    suspend fun close() {
+        try {
+            change.withLock {
+                stopAttempt()
+                network.leave(current)
+                current = null
+            }
+        } finally {
+            sockets.close()
+            network.close()
+        }
     }
 
     private suspend fun stopAttempt() {

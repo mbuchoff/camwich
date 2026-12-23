@@ -15,30 +15,42 @@ import android.util.Size
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.text.SimpleDateFormat
+import java.time.Instant
+import java.time.OffsetDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Date
 import java.util.Locale
 
 data class Clip(val id: String, val time: Long, val durationMs: Long, val bytes: Long, val phone: String) {
-    fun json() = JSONObject().put("id", id).put("time", time).put("durMs", durationMs).put("bytes", bytes).put("phone", phone)
+    fun json() = JSONObject().put("id", id)
+        .put("time", Instant.ofEpochMilli(time).atZone(ZoneId.systemDefault()).format(DateTimeFormatter.ISO_OFFSET_DATE_TIME))
+        .put("durMs", durationMs).put("bytes", bytes).put("phone", phone)
 
     companion object {
         fun decode(json: JSONObject) = Clip(
-            json.getString("id"), json.getLong("time"), json.getLong("durMs"), json.getLong("bytes"), json.getString("phone")
+            json.getString("id"), clipTime(json.get("time")), json.getLong("durMs"), json.getLong("bytes"), json.getString("phone")
         )
+
+        private fun clipTime(value: Any): Long = when (value) {
+            is Number -> value.toLong()
+            is String -> OffsetDateTime.parse(value).toInstant().toEpochMilli()
+            else -> error("Invalid clip time")
+        }
     }
 }
 
 class ClipLibrary(private val context: Context, private val phoneName: String) {
     private val resolver = context.contentResolver
     private val collection = MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-    private val pending = context.getSharedPreferences("pending-clips", Context.MODE_PRIVATE)
 
     val freeBytes: Long
         get() = StatFs(Environment.getExternalStorageDirectory().path).availableBytes
 
     class RecordingTarget(val uri: Uri, val descriptor: ParcelFileDescriptor)
 
-    fun begin(time: Long = System.currentTimeMillis()): RecordingTarget {
+    fun begin(time: Long = System.currentTimeMillis()): RecordingTarget = synchronized(activeRecordings) {
+        recover()
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.ROOT).format(Date(time))
         val values = ContentValues().apply {
             put(MediaStore.Video.Media.DISPLAY_NAME, "camwich_$stamp.mp4")
@@ -49,42 +61,50 @@ class ClipLibrary(private val context: Context, private val phoneName: String) {
         }
         val uri = checkNotNull(resolver.insert(collection, values)) { "Could not create the recording" }
         try {
-            check(pending.edit().putString(PENDING, uri.toString()).commit())
             val descriptor = checkNotNull(resolver.openFileDescriptor(uri, "rw"))
-            return RecordingTarget(uri, descriptor)
+            activeRecordings.add(uri)
+            RecordingTarget(uri, descriptor)
         } catch (error: Exception) {
-            resolver.delete(uri, null, null)
-            pending.edit().remove(PENDING).commit()
+            runCatching { resolver.delete(uri, null, null) }
             throw error
         }
     }
 
-    fun finish(target: RecordingTarget, save: Boolean, durationMs: Long): Clip? {
-        target.descriptor.close()
-        if (!save) {
-            resolver.delete(target.uri, null, null)
-            pending.edit().remove(PENDING).commit()
-            return null
+    fun finish(target: RecordingTarget, save: Boolean, durationMs: Long): Clip? = synchronized(activeRecordings) {
+        try {
+            target.descriptor.close()
+            if (!save) {
+                resolver.delete(target.uri, null, null)
+                return@synchronized null
+            }
+            val id = ContentUris.parseId(target.uri)
+            val created = resolver.query(target.uri, arrayOf(MediaStore.Video.Media.DATE_ADDED), null, null, null)
+                ?.use { if (it.moveToFirst()) it.getLong(0) else null }
+            val time = checkNotNull(created) * 1_000
+            val values = ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }
+            check(resolver.update(target.uri, values, null, null) == 1) { "Could not publish the recording" }
+            val bytes = runCatching { resolver.openAssetFileDescriptor(target.uri, "r")?.use { it.length } }.getOrNull() ?: 0
+            Clip(clipId(time, id), time, durationMs, bytes, phoneName)
+        } finally {
+            activeRecordings.remove(target.uri)
         }
-        val id = ContentUris.parseId(target.uri)
-        val values = ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }
-        check(resolver.update(target.uri, values, null, null) == 1) { "Could not publish the recording" }
-        pending.edit().remove(PENDING).commit()
-        val bytes = resolver.openAssetFileDescriptor(target.uri, "r")?.use { it.length } ?: 0
-        val created = resolver.query(target.uri, arrayOf(MediaStore.Video.Media.DATE_ADDED), null, null, null)
-            ?.use { if (it.moveToFirst()) it.getLong(0) else null }
-        val time = checkNotNull(created) * 1_000
-        return Clip(clipId(time, id), time, durationMs, bytes, phoneName)
     }
 
-    fun recover() {
-        val uri = pending.getString(PENDING, null)?.let(Uri::parse) ?: return
-        val state = resolver.query(
-            uri, arrayOf(MediaStore.Video.Media.IS_PENDING),
-            Bundle().apply { putInt(MediaStore.QUERY_ARG_MATCH_PENDING, MediaStore.MATCH_INCLUDE) }, null
-        )?.use { if (it.moveToFirst()) it.getInt(0) else null }
-        if (state == 1) resolver.delete(uri, null, null)
-        pending.edit().remove(PENDING).commit()
+    fun recover(): Unit = synchronized(activeRecordings) {
+        val query = Bundle().apply {
+            putInt(MediaStore.QUERY_ARG_MATCH_PENDING, MediaStore.MATCH_ONLY)
+            putString("android:query-arg-sql-selection", "$OWNED_PATH AND ${MediaStore.Video.Media.IS_PENDING} = 1")
+            putStringArray("android:query-arg-sql-selection-args", arrayOf(PATH, context.packageName))
+        }
+        val unfinished = checkNotNull(resolver.query(collection, arrayOf(MediaStore.Video.Media._ID), query, null)).use { cursor ->
+            buildList {
+                while (cursor.moveToNext()) add(ContentUris.withAppendedId(collection, cursor.getLong(0)))
+            }
+        }
+        for (uri in unfinished) {
+            if (uri in activeRecordings) continue
+            check(resolver.delete(uri, null, null) == 1) { "Could not remove an unfinished recording" }
+        }
     }
 
     fun page(before: String?, limit: Int): List<Clip> {
@@ -95,11 +115,11 @@ class ClipLibrary(private val context: Context, private val phoneName: String) {
         val time = MediaStore.Video.Media.DATE_ADDED
         val id = MediaStore.Video.Media._ID
         val where = buildString {
-            append("${MediaStore.Video.Media.RELATIVE_PATH} = ?")
+            append(OWNED_PATH)
             append(" AND ${MediaStore.Video.Media.IS_PENDING} = 0")
             if (position != null) append(" AND ($time < ? OR ($time = ? AND $id < ?))")
         }
-        val arguments = mutableListOf(PATH)
+        val arguments = mutableListOf(PATH, context.packageName)
         if (position != null) arguments.addAll(listOf((position.first / 1_000).toString(), (position.first / 1_000).toString(), position.second.toString()))
         val columns = arrayOf(id, time, MediaStore.Video.Media.DURATION, MediaStore.Video.Media.SIZE)
         val query = Bundle().apply {
@@ -119,13 +139,14 @@ class ClipLibrary(private val context: Context, private val phoneName: String) {
     }
 
     fun uri(id: String): Uri? {
-        val (_, row) = parseId(id) ?: return null
+        val (time, row) = parseId(id) ?: return null
+        if (clipId(time, row) != id) return null
         val uri = ContentUris.withAppendedId(collection, row)
         return resolver.query(
-            uri, arrayOf(MediaStore.Video.Media._ID),
-            "${MediaStore.Video.Media.RELATIVE_PATH} = ? AND ${MediaStore.Video.Media.IS_PENDING} = 0",
-            arrayOf(PATH), null
-        )?.use { if (it.moveToFirst()) uri else null }
+            uri, arrayOf(MediaStore.Video.Media.DATE_ADDED),
+            "$OWNED_PATH AND ${MediaStore.Video.Media.IS_PENDING} = 0",
+            arrayOf(PATH, context.packageName), null
+        )?.use { if (it.moveToFirst() && it.getLong(0) * 1_000 == time) uri else null }
     }
 
     fun open(id: String): AssetFileDescriptor? = uri(id)?.let { resolver.openAssetFileDescriptor(it, "r") }
@@ -145,7 +166,8 @@ class ClipLibrary(private val context: Context, private val phoneName: String) {
 
     private companion object {
         private const val PATH = "Movies/Camwich/"
-        private const val PENDING = "recording"
+        private const val OWNED_PATH = "${MediaStore.Video.Media.RELATIVE_PATH} = ? AND ${MediaStore.Video.Media.OWNER_PACKAGE_NAME} = ?"
+        private val activeRecordings = mutableSetOf<Uri>()
 
         fun clipId(time: Long, row: Long) = "$time-$row"
 

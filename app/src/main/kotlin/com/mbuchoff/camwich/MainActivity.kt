@@ -151,12 +151,12 @@ class MainActivity : ComponentActivity() {
                         } else if (state.waitingForTap) {
                             if (state.role == Role.CAMERA && state.recording) {
                                 Text("● REC  ${recordingTime(state.recMs)}")
-                                state.error?.let { Text(it, textAlign = TextAlign.Center) }
                                 Button(onClick = { CamwichSession.active?.action("stop") }) { Text("Stop and save") }
                             } else {
                                 Text("Open Camwich on both phones and touch them together.", textAlign = TextAlign.Center)
                             }
                         }
+                        SessionWarnings(state)
                     }
                 }
                 if (forget) {

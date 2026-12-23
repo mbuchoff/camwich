@@ -2,6 +2,8 @@
 """Exercise the history guard against disposable Git repositories."""
 
 import os
+import html
+import json
 from pathlib import Path
 import subprocess
 import tempfile
@@ -65,6 +67,16 @@ class HistoryGuard(unittest.TestCase):
         self.assertNotIn(PRIVATE_FIXTURE, result.stderr)
         body.write_text("Camwich records video.")
         self.assertEqual(0, self.guard("--text", body).returncode)
+
+    def test_pairing_records_are_rejected_without_a_configured_private_values_file(self):
+        self.env.pop("CAMWICH_PRIVATE_VALUES_FILE")
+        record = json.dumps(dict(pair="0123abcd", name="Fixture {Camera}", ssid="DIRECT-Z9-Camwich", **{"pass": "a" * 16}))
+        self.add_then_remove("fixture.txt", html.escape(record))
+        body = self.root / "pr-draft"
+        body.write_text(record)
+        for result in (self.push(), self.guard("--all"), self.guard("--text", body)):
+            self.assertNotEqual(0, result.returncode)
+            self.assertNotIn(record, result.stderr)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,8 @@
 #!/bin/sh
 set -eu
 exec python3 - "$@" 3<&0 <<'PY'
+import html
+import json
 import os
 import re
 from pathlib import Path
@@ -13,6 +15,23 @@ def git(*args):
 protected = re.compile(rb"(^|/)(?:\.signing|\.gradle|build)(?:/|$)|(?:^|/)local\.properties$|\.(?:jks|keystore)$|(?:^|/)[^/]*backup[^/]*\.xml$", re.I)
 pat = re.compile(rb"\b(?:github_pat_[a-zA-Z0-9_]{20,}|gh[pousr]_[a-zA-Z0-9]{20,})\b")
 text_secret = re.compile(rb"\b(?:github_pat_[a-zA-Z0-9_]{20,}|gh[pousr]_[a-zA-Z0-9]{20,})\b|(?i:password|passphrase|storePassword|keyPassword)\s*[:=]\s*['\"]?[a-zA-Z0-9_+./!@#%-]{12,}")
+json_decoder = json.JSONDecoder()
+
+def contains_pair_record(payload):
+    if b"Camwich" not in payload or b"ssid" not in payload:
+        return False
+    text = html.unescape(payload.decode(errors="replace"))
+    for match in re.finditer(r"\{", text):
+        try:
+            fields, _ = json_decoder.raw_decode(text[match.start():match.start() + 4096])
+        except ValueError:
+            continue
+        if (isinstance(fields, dict)
+                and re.fullmatch(r"[a-f0-9]{8}", str(fields.get("pair", "")))
+                and re.fullmatch(r"DIRECT-[A-Za-z0-9]{2}-Camwich", str(fields.get("ssid", "")))
+                and re.fullmatch(r"[A-Za-z0-9]{16}", str(fields.get("pass", "")))):
+            return True
+    return False
 def private_values():
     values = []
     configured = os.environ.get("CAMWICH_SIGNING_DIR")
@@ -38,7 +57,7 @@ def has_secret(payload):
 
 
 def contains_private_value(payload):
-    return pat.search(payload) or any(value in payload for value in values)
+    return pat.search(payload) or any(value in payload for value in values) or contains_pair_record(payload)
 
 if len(sys.argv) > 1 and sys.argv[1] == "--text":
     if any(has_secret(Path(path).read_bytes()) for path in sys.argv[2:]):

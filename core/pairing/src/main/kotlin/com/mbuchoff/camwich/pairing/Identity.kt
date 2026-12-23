@@ -36,10 +36,13 @@ class Identity private constructor(val phone: Phone, val key: KeyStore.PrivateKe
             val id = prefs.getString("phone", null) ?: Tap.randomId().also {
                 check(prefs.edit().putString("phone", it).commit())
             }
-            val name = runCatching { Settings.Global.getString(context.contentResolver, Settings.Global.DEVICE_NAME) }
-                .getOrNull()?.takeIf { it.isNotBlank() } ?: Build.MODEL
-            return Identity(Phone(id, Tap.shortName(name), fingerprint(key.certificate.publicKey)), key)
+            return Identity(Phone(id, currentName(context), fingerprint(key.certificate.publicKey)), key)
         }
+
+        fun currentName(context: Context): String = Tap.shortName(
+            runCatching { Settings.Global.getString(context.contentResolver, Settings.Global.DEVICE_NAME) }
+                .getOrNull()?.takeIf { it.isNotBlank() } ?: Build.MODEL
+        )
 
         fun fingerprint(key: PublicKey): String = Base64.getUrlEncoder().withoutPadding()
             .encodeToString(MessageDigest.getInstance("SHA-256").digest(key.encoded))

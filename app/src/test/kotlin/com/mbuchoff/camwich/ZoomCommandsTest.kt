@@ -7,10 +7,36 @@ import org.junit.Test
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.withTimeout
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 class ZoomCommandsTest {
+    @Test
+    fun `the Remote sends the final pinch zoom when the 100 ms rate limit allows`() = runBlocking {
+        var now = 0L
+        val sent = Channel<Wire.Packet>(Channel.UNLIMITED)
+        val link = ControlChannel { sent.trySend(it).isSuccess }
+        val commands = SessionCommands({ null }, { error("Unexpected Swap") }, { error("Unexpected inbound command") },
+            failure = { error(it) }, nowMs = { now })
+        commands.open(link)
+        suspend fun answer(packet: Wire.Packet) {
+            commands.receive(link, Wire.packet(Wire.Type.ANSWER, JSONObject().put("id", packet.json().getLong("id")).put("ok", true)))
+        }
+        val first = async(start = CoroutineStart.UNDISPATCHED) { commands.send("zoom", zoom = 2f) }
+        answer(sent.receive())
+        first.await()
+        now = 20
+        val final = async(start = CoroutineStart.UNDISPATCHED) { commands.send("zoom", zoom = 2.5f, finalZoom = true) }
+        assertTrue(sent.tryReceive().isFailure)
+        now = 100
+        val packet = withTimeout(1_000) { sent.receive() }
+        assertEquals(2.5, packet.json().getDouble("zoom"))
+        answer(packet)
+        final.await()
+        Unit
+    }
     @Test
     fun `zoom requests every eight milliseconds send ten zoom commands in each complete second`() = runBlocking {
         var now = 0L

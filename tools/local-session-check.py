@@ -2,7 +2,7 @@
 """Drive an emulator's real Camwich session through the debug loopback peer."""
 import argparse
 import base64
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 import os
 import re
@@ -53,8 +53,9 @@ class Device:
         self.shell("am", "force-stop", PACKAGE)
         self.hook("virtual-enable", freshPair=True)
         self.fixture_active = True
+        previous = self.events()
         self.shell("am", "start", "-W", "-n", f"{PACKAGE}/.MainActivity")
-        wait("session initialization", lambda: "session started" in self.events(), 12)
+        wait("session initialization", lambda: "session started" in self.fresh_events(previous), 12)
 
     def close_fixture(self):
         if self.fixture_active:
@@ -135,8 +136,8 @@ def replay_start(dev, source, incomplete=None):
     at = round(time.monotonic() * 1_000_000)
     dev.hook("virtual-frames", count=1, timeUs=at)
     status(dev, True, ms=800 if incomplete == "mid-recording" else 0)
-    first = at + (400_000 if incomplete == "missed beginning" else 66_667)
-    dev.hook("virtual-frames", count=16, recording=True, timeUs=first)
+    delay = {"missed beginning": 400_000, "missing first frame": 133_334}.get(incomplete, 66_667)
+    dev.hook("virtual-frames", count=16, recording=True, timeUs=at + delay, skip=int(incomplete == "missing first frame"))
     clip = "1000-1"
     if source == "answer":
         dev.hook("stop")
@@ -161,6 +162,176 @@ def replay_start(dev, source, incomplete=None):
     elapsed = wait("first committed Instant image", timing)
     assert 0 <= elapsed <= 500, (source, elapsed)
     print(f"PASS {source} receipt to first committed Instant image in {elapsed} ms", flush=True)
+
+
+def failed_save_after_relink(dev):
+    dev.launch()
+    dev.tap()
+    dev.link()
+    previous = "1000-1"
+    dev.send("STATUS", dict(rec=True, recMs=500, lens="main", zoom=1, lastClip=previous, error=None))
+    wait("active recording reported after linking", lambda: dev.state()["rec"])
+    dev.send("STATUS", dict(rec=False, recMs=0, lens="main", zoom=1, lastClip=previous, error="Could not save recording"))
+    wait("save failure reported", lambda: dev.state()["error"] == "Could not save recording")
+    assert dev.state()["screen"] == "LIVE", "The failed recording opened the previous clip"
+    print("PASS A save failure after joining during REC keeps Live open", flush=True)
+
+
+def capture_recovery(dev):
+    created = []
+    def camera():
+        dev.launch()
+        dev.tap(reader=False)
+        dev.link()
+        wait("Camera ready", lambda: "ready=true" in dev.hook("state"))
+
+    camera()
+    prior = dev.hook("virtual-latest-clip")
+    dev.hook("virtual-recording-hold", stage="preparation")
+    dev.hook("rec")
+    wait("recording preparation held", lambda: dev.hook("virtual-recording-held") == "true")
+    dev.send("COMMAND", dict(id=501, do="stop"))
+    time.sleep(0.2)
+    dev.hook("virtual-recording-release")
+    dev.outgoing("ANSWER", lambda result: result["id"] == 501)
+    assert not dev.state()["rec"]
+    recent = dev.hook("virtual-latest-clip")
+    if recent and recent != prior:
+        created.append(recent)
+    print("PASS STOP during preparation completes without leaving a recording running", flush=True)
+
+    for stage in ("finalize", "publication"):
+        camera()
+        previous = dev.hook("virtual-latest-clip")
+        dev.hook("rec")
+        wait("active recording", lambda: dev.state()["rec"])
+        time.sleep(0.7)
+        dev.hook("virtual-recording-hold", stage=stage)
+        before = dev.events()
+        start = time.monotonic()
+        dev.hook("virtual-session-stop")
+        wait(f"{stage} held", lambda: dev.hook("virtual-recording-held") == "true")
+        if stage == "publication":
+            dev.shell("am", "start", "-W", "-n", f"{PACKAGE}/.MainActivity")
+        wait("foreground session stopped", lambda: "session stopped reason=notification" in dev.fresh_events(before))
+        assert time.monotonic() - start < 5, "Closing the foreground session exceeded five seconds"
+        dev.hook("virtual-recording-release")
+        published = wait("recording published after session stopped", lambda: (
+            clip if (clip := dev.hook("virtual-latest-clip")) and clip != previous else None))
+        created.append(published)
+        if stage == "publication":
+            wait("reopened session initialized", lambda: "session started" in dev.fresh_events(before))
+            dev.link()
+        print(f"PASS Session Stop finishes within five seconds and a delayed {stage} still saves", flush=True)
+    for clip in created:
+        dev.hook("delete-test-clip", clip=clip)
+
+    camera()
+    previous = dev.hook("virtual-latest-clip")
+    dev.hook("rec")
+    wait("recording started", lambda: dev.state()["rec"])
+    dev.close_peer()
+    try:
+        dev.hook("virtual-tap", peer=OTHER, appReader=False)
+    except RuntimeError as failure:
+        assert "refused" in str(failure)
+    else:
+        raise AssertionError("A new partner was accepted during offline REC")
+    wait("recording refusal shown", lambda: "Stop and save before pairing" in dev.state()["headline"])
+    dev.tap_text("Stop and save")
+    wait("pairing instructions restored", lambda: "Stop and save" not in dev.state()["headline"] and not dev.state()["rec"])
+    recent = dev.hook("virtual-latest-clip")
+    if recent and recent != previous:
+        dev.hook("delete-test-clip", clip=recent)
+    dev.tap(OTHER, reader=False)
+    dev.link(OTHER)
+    print("PASS Stop and save clears the refusal and allows a different partner", flush=True)
+
+
+def storage_and_identity(dev):
+    dev.launch()
+    pending = dev.hook("virtual-pending-row")
+    assert dev.hook("virtual-row-exists", uri=pending) == "true"
+    dev.launch()
+    assert dev.hook("virtual-row-exists", uri=pending) == "false"
+    print("PASS Reopen removes an unfinished owned recording with no saved marker", flush=True)
+
+    dev.close_fixture()
+    dev.shell("am", "force-stop", PACKAGE)
+    dev.hook("virtual-enable", freshPair=True)
+    dev.fixture_active = True
+    dev.hook("virtual-fail-identity")
+    before = dev.events()
+    dev.shell("am", "start", "-W", "-n", f"{PACKAGE}/.MainActivity")
+    wait("identity error", lambda: "Could not open the Camwich identity" in dev.state()["headline"])
+    dev.shell("input", "keyevent", "HOME")
+    dev.shell("am", "start", "-W", "-n", f"{PACKAGE}/.MainActivity")
+    wait("session initialized after reopen", lambda: "session started" in dev.fresh_events(before))
+    dev.tap()
+    dev.link()
+    print("PASS Reopen retries a transient identity provider failure and links", flush=True)
+
+
+def media_failure_during_recording(dev):
+    dev.launch()
+    fixture = fixture_clip(dev.output)
+    target = f"/sdcard/Android/data/{PACKAGE}/files/catalog-fixture.mp4"
+    dev.adb("push", str(fixture), target)
+    seed, = dev.data("virtual-seed-clips", count=1)
+    saved = None
+    try:
+        dev.tap(reader=False)
+        dev.link()
+        wait("Camera ready", lambda: "ready=true" in dev.hook("state"))
+        dev.hook("rec")
+        wait("active REC", lambda: dev.state()["rec"])
+        dev.hook("virtual-fail-clip-read")
+        dev.send("GET", dict(clip=seed, part="video", **{"from": 0}))
+        dev.outgoing("CLIP_DATA", lambda data: data["clip"] == seed and data["total"] == 0)
+        assert dev.state()["linked"] and dev.state()["rec"]
+        print("PASS An unrelated copy read failure leaves the link and REC running", flush=True)
+
+        dev.hook("virtual-storage-full")
+        saved = wait("low storage stops and publishes the recording", lambda: (
+            clip if (clip := dev.hook("virtual-latest-clip")) and clip != seed else None))
+        wait("storage warning survives Finalize", lambda: not dev.state()["rec"] and dev.state()["error"] == "Storage full")
+        print("PASS Low storage saves the current recording and leaves its warning visible", flush=True)
+    finally:
+        for clip in filter(None, (seed, saved)):
+            dev.hook("delete-test-clip", clip=clip)
+        dev.shell("rm", "-f", target)
+
+
+def camera_bind_recovery(dev):
+    dev.launch()
+    dev.hook("virtual-lens-cap", lens="main", profile="1080p")
+    dev.hook("virtual-reject-bind", height=1080)
+    dev.tap(reader=False)
+    dev.link()
+    info = dev.outgoing("CAMERA_INFO", lambda value: any(lens["id"] == "main" and lens["video"]["h"] < 1080 for lens in value["lenses"]))
+    assert info["body"]["lenses"]
+    wait("lower Camera mode ready", lambda: "ready=true" in dev.hook("state"))
+    dev.hook("virtual-reject-bind", lens="front")
+    dev.send("COMMAND", dict(id=601, do="lens", lens="front"))
+    assert not dev.outgoing("ANSWER", lambda row: row["id"] == 601)["body"]["ok"]
+    dev.send("COMMAND", dict(id=602, do="lens", lens="main"))
+    assert dev.outgoing("ANSWER", lambda row: row["id"] == 602)["body"]["ok"]
+    wait("Back Camera ready after rejection", lambda: "ready=true" in dev.hook("state"))
+    dev.send("COMMAND", dict(id=603, do="rec"))
+    assert dev.outgoing("ANSWER", lambda row: row["id"] == 603)["body"]["ok"]
+    wait("Back Camera records", lambda: dev.state()["rec"])
+    time.sleep(0.5)
+    dev.send("COMMAND", dict(id=604, do="stop"))
+    answer = dev.outgoing("ANSWER", lambda row: row["id"] == 604)["body"]
+    assert answer["ok"]
+    saved = answer["clip"]
+    stamp, row = saved.split("-")
+    try:
+        assert dev.hook("virtual-clip-exists", clip=saved) == "true"
+        assert dev.hook("virtual-clip-exists", clip=f"{int(stamp) + 1000}-{row}") == "false"
+    finally:
+        dev.hook("delete-test-clip", clip=saved)
+    print("PASS Rejected 1080p advertises a lower mode, and rejected Front leaves Back able to record", flush=True)
 
 
 def swaps(dev):
@@ -195,9 +366,25 @@ def swaps(dev):
     assert dev.state()["swaps"] == 3
     print("PASS persisted Swap across loss and retap, duplicate command and simultaneous Swap", flush=True)
 
+    dev.launch()
+    dev.tap(reader=False)
+    dev.link()
+    wait("Camera ready before Swap", lambda: "ready=true" in dev.hook("state"))
+    dev.hook("virtual-swap")
+    dev.outgoing("COMMAND", lambda body: body["do"] == "swap")
+    dev.hook("virtual-peer-role", role="camera", swaps=1)
+    dev.send("COMMAND", dict(id=104, do="rec"))
+    refused = dev.outgoing("ANSWER", lambda body: body["id"] == 104)["body"]
+    assert not refused["ok"] and "Swap" in refused["error"]
+    wait("unconfirmed Swap reconnects for Hello", lambda: not dev.state()["linked"])
+    assert dev.link()["role"] == "remote" and dev.state()["swaps"] == 1
+    print("PASS Pending Swap blocks REC and a lost answer settles the two roles at relink", flush=True)
+
 
 def replacement(dev):
     dev.launch()
+    dev.hook("virtual-select-version", version=0)
+    assert 'text="Update Camwich on Fixture camera"' in dev.hierarchy()
     old = dev.tap()
     dev.link()
     dev.close_peer()
@@ -212,15 +399,73 @@ def replacement(dev):
     hierarchy = dev.adb("exec-out", "uiautomator", "dump", "/dev/tty")
     assert "Update Camwich" in hierarchy
     dev.hook("virtual-close", peer=OTHER)
+    dev.hook("virtual-open", peer=OTHER, version=999)
+    wait("this phone needs the same protocol as its newer peer", lambda: "Update Camwich on this phone" in dev.state()["headline"])
+    dev.hook("virtual-close", peer=OTHER)
     assert dev.link(OTHER)["peer"] == new["phone"]
     dev.hook("stop")
     stop = dev.outgoing("COMMAND", lambda body: body["do"] == "stop", peer=OTHER)["body"]
     dev.close_peer(OTHER)
     wait("STOP not confirmed", lambda: dev.state()["error"] == "STOP not confirmed")
+    assert 'text="STOP not confirmed"' in dev.hierarchy()
     dev.link(OTHER)
     dev.send("ANSWER", dict(id=stop["id"], ok=True, clip="1000-1"), peer=OTHER)
     assert dev.state()["screen"] == "LIVE"
     print("PASS new pair, old pin refused, actual version prompt and stale STOP reply ignored", flush=True)
+
+    dev.launch()
+    dev.tap()
+    dev.link()
+    status(dev, recording=True, ms=500)
+    wait("old partner is recording", lambda: dev.state()["rec"])
+    dev.close_peer()
+    dev.tap(OTHER, reader=False)
+    wait("new partner makes this phone Camera", lambda: dev.state()["role"] == "camera")
+    current = dev.state()
+    assert not current["rec"], "The new Camera phone inherited the old Remote recording indication"
+    dev.link(OTHER)
+    print("PASS A new Camera phone clears the previous partner's recording state", flush=True)
+
+
+def media_interruption(dev):
+    dev.launch()
+    peer = dev.tap()["phone"]
+    dev.link()
+    first, second = "1000-1", "2000-2"
+    dev.outgoing("LIST")
+    clips = [dict(id=clip, time=datetime.fromtimestamp(int(clip.split("-")[0]) / 1000, tz=timezone.utc).isoformat(),
+                  durMs=1000, bytes=4, phone=PEER) for clip in (second, first)]
+    dev.send("CLIPS", dict(clips=clips, more=False))
+    status(dev, recording=True, ms=10_000)
+    wait("Remote recording timer advances between Status packets", lambda: re.search(r'● REC\s+0:1[1-9]', dev.hierarchy()))
+    status(dev)
+    dev.tap_text("Clips")
+    dev.send("STATUS", dict(rec=True, recMs=1000, lens="main", zoom=1, lastClip=None, error="Microphone interrupted · still filming"))
+    assert "Microphone interrupted" in dev.hierarchy()
+    status(dev)
+    dev.hook("virtual-open-clip", phone=peer, clip=first)
+    assert dev.outgoing("GET", lambda request: request["clip"] == first and request["part"] == "video")["body"]["from"] == 0
+    identifier = first.encode()
+    packet = bytes([len(identifier)]) + identifier + struct.pack(">Bqq", 1, 0, 4) + b"12"
+    dev.hook("virtual-send", type="CLIP_DATA", data=base64.b64encode(packet).decode())
+    wait("copy is half complete", lambda: "50%" in dev.hierarchy())
+    dev.tap_text("Back")
+    dev.close_peer()
+    dev.tap_text(dev.state()["headline"])
+    assert dev.state()["screen"] == "PROMPT"
+    dev.link()
+    wait("Clips restored after relink", lambda: dev.state()["screen"] == "CLIPS")
+    assert dev.outgoing("GET", lambda request: request["part"] == "video")["body"]["from"] == 2
+    dev.close_peer()
+    dev.hook("virtual-open-clip", phone=peer, clip=second)
+    wait("unavailable offline clip shown", lambda: "Reconnect to play this clip" in dev.hierarchy())
+    dev.tap_text(dev.state()["headline"])
+    assert dev.state()["screen"] == "PROMPT"
+    dev.link()
+    wait("Replay restored after relink", lambda: dev.state()["screen"] == "REPLAY")
+    request = dev.outgoing("GET", lambda body: body["part"] == "video")["body"]
+    assert request["clip"] == first and request["from"] == 2, request
+    print("PASS Relink restores the previous media screen, and offline selection preserves the existing copy", flush=True)
 
 
 def open_forget_confirmation(dev, *, reader=True):
@@ -310,7 +555,8 @@ def catalog(dev):
             return tuple(map(int, clip_id.split("-")))
 
         def entry(clip_id):
-            return dict(id=clip_id, time=cursor(clip_id)[0], durMs=1_000, bytes=file.stat().st_size, phone=PEER)
+            stamp = datetime.fromtimestamp(cursor(clip_id)[0] / 1000, tz=timezone.utc).isoformat()
+            return dict(id=clip_id, time=stamp, durMs=1_000, bytes=file.stat().st_size, phone=PEER)
 
         duplicate_id = seeded[len(seeded) // 2]
         anchor = cursor(duplicate_id)[0]
@@ -327,21 +573,46 @@ def catalog(dev):
 
         _, first = answer_page()
         dev.tap_text("Clips")
-        wait("two first catalog pages", lambda: len(dev.state()["clips"]) >= 200)
+        def order(ref):
+            return (-cursor(ref[1])[0], -cursor(ref[1])[1], ref[0])
+
+        def refs(state):
+            return [(row["phone"], row["id"]) for row in state["clips"] if row["phone"] != own or row["id"] in seeded]
+
+        expected = sorted([(own, clip_id) for clip_id in seeded] + [(partner, row["id"]) for row in remote], key=order)
+        def check_prefix(seen):
+            for index, (actual, wanted) in enumerate(zip(seen, expected)):
+                assert actual == wanted, f"Catalog reordered at {index}/{len(seen)}: {actual} != {wanted}"
+            assert len(seen) <= len(expected)
+
+        initial = wait("first safely ordered catalog entries", lambda: refs(dev.state()))
+        check_prefix(initial)
         deleted = first[-1]["id"]
         remote[:] = [row for row in remote if row["id"] != deleted]
         inserted = entry(f"{anchor + 300_000}-20000")
         remote.append(inserted)
-        dev.hook("virtual-next-page")
-        before, _ = answer_page()
-        assert before == deleted, (before, deleted)
+        for _ in range(3):
+            current = refs(dev.state())
+            check_prefix(current)
+            if not dev.state()["more"]:
+                break
+            dev.hook("virtual-next-page")
+            packets = dev.data("virtual-outgoing", peer=PEER)
+            request = next((packet["body"] for packet in packets if packet["type"] == "LIST"), None)
+            if request:
+                before = request.get("before")
+                assert before == deleted, (before, deleted)
+                candidates = sorted((row for row in remote if cursor(row["id"]) < cursor(before)),
+                                    key=lambda row: cursor(row["id"]), reverse=True)
+                dev.send("CLIPS", dict(clips=candidates[:request["limit"]], more=len(candidates) > request["limit"]))
+            time.sleep(0.3)
         result = wait("catalog exhausted", lambda: (row if not (row := dev.state())["more"] else None))
-        visible = [(row["phone"], row["id"]) for row in result["clips"]]
+        visible = refs(result)
         assert len(visible) == len(set(visible)), visible
         assert set(visible) - {(partner, deleted)} == (
             {(own, clip_id) for clip_id in seeded} |
             {(partner, row["id"]) for row in remote if row != inserted})
-        assert visible == sorted(visible, key=lambda ref: (cursor(ref[1])[0], ref[1]), reverse=True)
+        assert visible == expected
         assert (own, duplicate_id) in visible and (partner, duplicate_id) in visible
         print(f"PASS {len(visible)} interleaved clips, deleted cursor advanced, distinct phone IDs retained", flush=True)
     finally:
@@ -531,6 +802,20 @@ def replay_audio(dev):
     assert dev.data("virtual-audio")["audiblePcm"] == muted
     print("PASS known-tone Replay muted by default, audible at 1×, muted at both slow rates and on a frame step", flush=True)
 
+    dev.launch()
+    dev.tap()
+    dev.link()
+    clip = "1000-21"
+    status(dev, clip=clip)
+    dev.tap_text("Replay")
+    dev.outgoing("GET", lambda body: body["clip"] == clip and body["part"] == "video")
+    payload = b"invalid video fixture"
+    identifier = clip.encode()
+    packet = bytes([len(identifier)]) + identifier + struct.pack(">Bqq", 1, 0, len(payload)) + payload
+    dev.hook("virtual-send", type="CLIP_DATA", data=base64.b64encode(packet).decode())
+    wait("playback error visible", lambda: "Could not play the full recording" in dev.hierarchy())
+    print("PASS Full Replay visibly reports an unreadable video", flush=True)
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -538,7 +823,8 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--apk", type=Path)
     parser.add_argument("--tap-history", type=Path, help="Optional historical prompt tap trace from the acceptance plan")
-    cases = ("replay", "swap", "partner", "forget", "catalog", "retap", "lens", "audio")
+    cases = ("replay", "failed-save", "capture-recovery", "storage-identity", "media-failure", "bind-recovery", "swap", "partner",
+             "forget", "catalog", "media-interruption", "retap", "lens", "audio")
     parser.add_argument("--cases", nargs="+", default=cases, choices=cases)
     args = parser.parse_args()
     if not re.fullmatch(r"emulator-\d+", args.serial):
@@ -556,7 +842,18 @@ def main():
                 replay_start(dev, "answer")
                 replay_start(dev, "status")
                 replay_start(dev, "status", incomplete="missed beginning")
+                replay_start(dev, "status", incomplete="missing first frame")
                 replay_start(dev, "status", incomplete="mid-recording")
+            elif case == "failed-save":
+                failed_save_after_relink(dev)
+            elif case == "capture-recovery":
+                capture_recovery(dev)
+            elif case == "storage-identity":
+                storage_and_identity(dev)
+            elif case == "media-failure":
+                media_failure_during_recording(dev)
+            elif case == "bind-recovery":
+                camera_bind_recovery(dev)
             elif case == "swap":
                 swaps(dev)
             elif case == "partner":
@@ -565,6 +862,8 @@ def main():
                 forget_pairing(dev)
             elif case == "catalog":
                 catalog(dev)
+            elif case == "media-interruption":
+                media_interruption(dev)
             elif case == "retap":
                 retaps(dev, args.tap_history)
             elif case == "lens":

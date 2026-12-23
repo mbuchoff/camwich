@@ -1,5 +1,6 @@
 package com.mbuchoff.camwich.camera
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
@@ -73,6 +74,29 @@ internal class Lenses(context: Context) {
 
     fun calibrate(physicalId: String, zoom: Float) {
         saved.edit().putFloat("zoom:$physicalId", zoom).apply()
+    }
+
+    @SuppressLint("RestrictedApi")
+    fun captureModes(requested: Lens, info: CameraInfo): List<Lens> {
+        val qualities = listOf(Quality.FHD, Quality.HD, Quality.SD)
+        val capabilities = Recorder.getVideoCapabilities(info, requested.capabilitiesSource)
+        val supported = capabilities.getSupportedQualities(DynamicRange.SDR)
+        val chars = cameras.getCameraCharacteristics(Camera2CameraInfo.from(info).cameraId)
+        val rates = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES).orEmpty()
+            .filter { it.lower <= requested.mode.fps }.map { minOf(it.upper, requested.mode.fps) }
+            .filter { it > 0 }.distinct().sortedDescending()
+        return buildList {
+            for (quality in qualities.dropWhile { it != requested.quality }) {
+                val size = if (quality == requested.quality) requested.mode else {
+                    if (quality !in supported) continue
+                    val resolution = capabilities.getProfiles(quality, DynamicRange.SDR)?.defaultVideoProfile ?: continue
+                    VideoMode(resolution.width, resolution.height, requested.mode.fps)
+                }
+                for (fps in (listOf(requested.mode.fps) + rates).distinct()) {
+                    add(requested.copy(mode = size.copy(fps = fps), quality = quality))
+                }
+            }
+        }
     }
 
     fun available(infos: List<CameraInfo>): List<Lens> = buildList {

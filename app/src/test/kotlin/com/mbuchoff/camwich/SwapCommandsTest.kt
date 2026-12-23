@@ -6,6 +6,7 @@ import com.mbuchoff.camwich.pairing.Phone
 import com.mbuchoff.camwich.pairing.Role
 import com.mbuchoff.camwich.protocol.Wire
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
@@ -14,6 +15,21 @@ import kotlin.test.assertEquals
 import kotlin.test.assertNull
 
 class SwapCommandsTest {
+    @Test
+    fun `disconnect reports lost connection for pending REC and unconfirmed STOP`() = runBlocking {
+        val failures = mutableListOf<String>()
+        val link = ControlChannel { true }
+        val commands = SessionCommands({ null }, { error("Unexpected Swap") }, { error("Unexpected incoming command") }, failures::add)
+        commands.open(link)
+        val stop = async(Dispatchers.Unconfined) { commands.send("stop") }
+        val record = async(Dispatchers.Unconfined) { commands.send("rec") }
+
+        commands.close(link)
+
+        assertEquals("STOP not confirmed", stop.await().error)
+        assertEquals("Connection lost", record.await().error)
+    }
+
     @Test
     fun `the phone becoming remote sends its Swap answer before requesting clips`() = runBlocking {
         val packets = mutableListOf<Wire.Packet>()

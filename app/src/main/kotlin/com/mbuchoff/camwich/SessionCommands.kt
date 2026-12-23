@@ -5,6 +5,7 @@ import com.mbuchoff.camwich.link.ControlChannel
 import com.mbuchoff.camwich.pairing.Pairing
 import com.mbuchoff.camwich.protocol.Wire
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
@@ -15,7 +16,8 @@ internal class SessionCommands(
     private val applySwap: suspend (Pairing) -> CommandResult,
     private val runLocal: suspend (JSONObject) -> CommandResult,
     private val failure: (String) -> Unit,
-    private val nowMs: () -> Long = SystemClock::elapsedRealtime
+    private val nowMs: () -> Long = SystemClock::elapsedRealtime,
+    private val reconcile: (ControlChannel) -> Unit = {}
 ) {
     private class Pending(
         val action: String,
@@ -29,11 +31,15 @@ internal class SessionCommands(
     private var id = 0L
     private var highestReceived = 0L
     private var lastZoom = -100L
+    private var lastZoomRatio: Float? = null
+    private var zoomRequest = 0L
+    val swapping get() = outstanding.values.any { it.action == "swap" }
 
     fun open(connection: ControlChannel) {
         peer = connection
         answered.clear()
         lastZoom = -100
+        lastZoomRatio = null
         highestReceived = 0
     }
 
@@ -41,22 +47,34 @@ internal class SessionCommands(
         if (peer !== connection) return
         peer = null
         answered.clear()
-        outstanding.values.forEach {
+        val pending = outstanding.values.toList()
+        outstanding.clear()
+        pending.forEach {
             val text = if (it.action == "stop") "STOP not confirmed" else "Connection lost"
             it.result.complete(CommandResult(text))
         }
-        outstanding.clear()
     }
 
-    suspend fun send(action: String, lens: String? = null, zoom: Float? = null): CommandResult {
+    suspend fun send(action: String, lens: String? = null, zoom: Float? = null, finalZoom: Boolean = false): CommandResult {
         val connection = peer ?: return CommandResult("Connection lost")
         when (action) {
             "zoom" -> {
-                val now = nowMs()
-                if (now - lastZoom < 100) return CommandResult()
-                lastZoom = now
+                val request = ++zoomRequest
+                if (finalZoom && zoom == lastZoomRatio) return CommandResult()
+                while (true) {
+                    val now = nowMs()
+                    val remaining = 100 - (now - lastZoom)
+                    if (remaining <= 0) {
+                        lastZoom = now
+                        lastZoomRatio = zoom
+                        break
+                    }
+                    if (!finalZoom) return CommandResult()
+                    delay(remaining)
+                    if (peer !== connection || request != zoomRequest) return CommandResult()
+                }
             }
-            "swap" -> if (outstanding.values.any { it.action == "swap" }) return CommandResult()
+            "swap" -> if (swapping) return CommandResult()
         }
         val commandId = ++id
         val command = JSONObject().put("id", commandId).put("do", action)
@@ -68,6 +86,7 @@ internal class SessionCommands(
         return try {
             val transmitted = connection.sendControl(Wire.packet(Wire.Type.COMMAND, command))
             val answer = if (transmitted) withTimeoutOrNull(2_000) { result.await() } else null
+            if (answer == null && action == "swap" && peer === connection) reconcile(connection)
             val confirmed = answer ?: CommandResult(if (action == "stop") "STOP not confirmed" else "Command not confirmed")
             confirmed.error?.let(failure)
             confirmed
@@ -114,6 +133,7 @@ internal class SessionCommands(
                 val swapFrom = pending.swapFrom
                 val result = if (error == null && swapFrom != null) applySwap(swapFrom) else CommandResult(error, clip)
                 result.afterReply?.invoke()
+                if (error == null && swapFrom != null && result.error != null && peer === connection) reconcile(connection)
                 pending.result.complete(result)
             }
             else -> Unit

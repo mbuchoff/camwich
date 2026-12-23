@@ -55,6 +55,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackParameters
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.exoplayer.ExoPlayer
@@ -65,6 +66,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
 
 @Composable
@@ -95,7 +97,7 @@ private fun ReplayPlayer(viewing: ViewingClip, modifier: Modifier) {
     val instant = viewing.instant
     val fullTimes by produceState<LongArray?>(null, uri) {
         value = uri?.let { file ->
-            withContext(Dispatchers.IO) { runCatching { presentationTimes(context, file) }.getOrNull() }
+            withContext(Dispatchers.IO) { runCatching { presentationTimes(context, file) }.getOrDefault(LongArray(0)) }
         }
     }
     val instantTimes = remember(instant) { instant?.pictures.orEmpty().map { it.timeUs }.toLongArray() }
@@ -111,6 +113,7 @@ private fun ReplayPlayer(viewing: ViewingClip, modifier: Modifier) {
     val player = remember(uri) { uri?.let { replayPlayer(context) } }
     var showingFull by remember(player) { mutableStateOf(instant == null) }
     var renderedVideo by remember(player) { mutableStateOf(false) }
+    var videoError by remember(player) { mutableStateOf<String?>(null) }
 
     DisposableEffect(player, uri) {
         val listener = object : Player.Listener {
@@ -120,6 +123,16 @@ private fun ReplayPlayer(viewing: ViewingClip, modifier: Modifier) {
 
             override fun onRenderedFirstFrame() {
                 renderedVideo = true
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                videoError = "Could not play the full recording"
+                if (instantTimes.isNotEmpty()) {
+                    timeUs = timeUs.coerceAtMost(instantTimes.last())
+                    showingFull = false
+                } else {
+                    play = false
+                }
             }
         }
         player?.addListener(listener)
@@ -163,6 +176,7 @@ private fun ReplayPlayer(viewing: ViewingClip, modifier: Modifier) {
     }
 
     LaunchedEffect(player, play, fullStill, stillIndex) {
+        if (videoError != null || fullStill == null) return@LaunchedEffect
         val times = fullTimes ?: return@LaunchedEffect
         if (!showingFull && !play && fullStill?.index == indexAt(times, timeUs)) {
             player?.seekTo(timeUs / 1_000)
@@ -184,8 +198,8 @@ private fun ReplayPlayer(viewing: ViewingClip, modifier: Modifier) {
         }
     }
 
-    LaunchedEffect(player, play, speed, speaker, instantSeek) {
-        if (player == null) return@LaunchedEffect
+    LaunchedEffect(player, play, speed, speaker, instantSeek, videoError) {
+        if (player == null || videoError != null) return@LaunchedEffect
         if (!play) {
             player.pause()
             player.volume = 0f
@@ -197,18 +211,26 @@ private fun ReplayPlayer(viewing: ViewingClip, modifier: Modifier) {
             player.seekTo(timeUs / 1_000)
             player.playbackParameters = PlaybackParameters(speed + 0.5f)
             player.play()
-            while (!showingFull) {
-                val fullUs = player.currentPosition * 1_000
-                val frameReady = renderedVideo && player.playbackState == Player.STATE_READY
-                when (replayHandoff(timeUs, fullUs, frameReady)) {
-                    ReplayHandoff.PREPARING, ReplayHandoff.CATCH_UP -> player.play()
-                    ReplayHandoff.WAIT -> player.pause()
-                    ReplayHandoff.SHOW_FULL -> {
-                        timeUs = fullUs
-                        showingFull = true
+            val aligned = withTimeoutOrNull(3_000) {
+                while (!showingFull) {
+                    val fullUs = player.currentPosition * 1_000
+                    val frameReady = renderedVideo && player.playbackState == Player.STATE_READY
+                    when (replayHandoff(timeUs, fullUs, frameReady)) {
+                        ReplayHandoff.PREPARING, ReplayHandoff.CATCH_UP -> player.play()
+                        ReplayHandoff.WAIT -> player.pause()
+                        ReplayHandoff.SHOW_FULL -> {
+                            timeUs = fullUs
+                            showingFull = true
+                        }
                     }
+                    if (!showingFull) delay(10)
                 }
-                if (!showingFull) delay(10)
+                true
+            }
+            if (aligned != true) {
+                player.pause()
+                videoError = "Could not switch to full replay"
+                return@LaunchedEffect
             }
         }
         player.playbackParameters = PlaybackParameters(speed)
@@ -216,6 +238,7 @@ private fun ReplayPlayer(viewing: ViewingClip, modifier: Modifier) {
         player.play()
         while (isActive) {
             if (player.playbackState == Player.STATE_ENDED) {
+                timeUs = fullTimes?.lastOrNull() ?: (player.currentPosition * 1_000)
                 play = false
                 break
             }
@@ -231,8 +254,8 @@ private fun ReplayPlayer(viewing: ViewingClip, modifier: Modifier) {
         if (showingFull) player?.seekTo(timeUs / 1_000) else instantSeek++
     }
     val step: (Int) -> Unit = { direction ->
-        play = false
         if (positions != null && positions.isNotEmpty()) {
+            play = false
             val target = (indexAt(positions, timeUs) + direction).coerceIn(positions.indices)
             seek(positions[target])
         }
@@ -294,7 +317,8 @@ private fun ReplayPlayer(viewing: ViewingClip, modifier: Modifier) {
                 )
             }
         }
-        viewing.error?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
+        val message = viewing.error ?: videoError ?: if (fullTimes?.isEmpty() == true) "Frame positions are unavailable" else null
+        message?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
         if (maxTime > 0) {
             Slider(value = timeUs.coerceAtMost(maxTime).toFloat() / maxTime, onValueChange = { seek((it * maxTime).toLong()) })
         }
@@ -304,8 +328,8 @@ private fun ReplayPlayer(viewing: ViewingClip, modifier: Modifier) {
             verticalAlignment = Alignment.CenterVertically
         ) {
             StepButton("Previous frame") { count -> step(-count) }
-            Button(onClick = {
-                if (!play && maxTime > 0 && timeUs >= maxTime) seek(0L)
+            Button(enabled = videoError == null || instantTimes.isNotEmpty(), onClick = {
+                if (!play && (maxTime > 0 && timeUs >= maxTime || showingFull && player?.playbackState == Player.STATE_ENDED)) seek(0L)
                 play = !play
             }) { Text(if (play) "Pause" else "Play") }
             StepButton("Next frame") { count -> step(count) }

@@ -16,6 +16,33 @@ class ClipDownloadTest {
     private val second = ClipRef("camera", "second")
 
     @Test
+    fun `reselecting a clip ignores the delayed chunk from its canceled copy`() {
+        val copies = ClipCopies(temp.newFolder()) { 5_000_000_000 }
+        val download = ClipDownload(copies)
+        download.start(first)
+        download.receive(first, part(first, 0, 4, byteArrayOf(1, 2)), viewing = true)
+        download.start(second)
+        download.start(first)
+
+        assertNull(download.receive(first, part(first, 2, 4, byteArrayOf(3, 4)), viewing = true))
+        val done = assertNotNull(download.receive(first, part(first, 0, 4, byteArrayOf(1, 2, 3, 4)), viewing = true))
+        assertContentEquals(byteArrayOf(1, 2, 3, 4), assertNotNull(done.file).readBytes())
+    }
+
+    @Test
+    fun `completing a background copy keeps the clip open in Replay within the cache limit`() {
+        val copies = ClipCopies(temp.newFolder(), maxBytes = 6) { 5_000_000_000 }
+        val download = ClipDownload(copies)
+        copies.append(second, part(second, 0, 4, byteArrayOf(1, 2, 3, 4)))
+        download.start(first)
+
+        download.receive(first, part(first, 0, 4, byteArrayOf(5, 6, 7, 8)), viewing = false) { second }
+
+        assertContentEquals(byteArrayOf(1, 2, 3, 4), assertNotNull(copies.cached(second)).readBytes())
+        assertNull(copies.cached(first))
+    }
+
+    @Test
     fun `returning from Replay to Clips lets an in-progress cacheable copy finish`() {
         val copies = ClipCopies(temp.newFolder()) { 5_000_000_000 }
         val download = ClipDownload(copies)

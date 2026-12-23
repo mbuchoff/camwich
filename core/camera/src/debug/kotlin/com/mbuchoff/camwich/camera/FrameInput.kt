@@ -6,12 +6,45 @@ import android.graphics.SurfaceTexture
 import android.util.Size
 import android.view.Surface
 import androidx.camera.video.Quality
+import kotlinx.coroutines.CompletableDeferred
 
 object CameraFixtures {
     @Volatile var pattern = false
     internal var orientationConsumer: ((Int) -> Unit)? = null
     internal var orientation: Int? = null
     internal var qualityCap: Pair<String, Quality>? = null
+    internal var rejectedLens: String? = null
+    internal var rejectedHeight: Int? = null
+    @Volatile var storageFull = false
+    private class Gate(val stage: String) {
+        val reached = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+    }
+    private var gate: Gate? = null
+
+    fun holdRecording(stage: String) {
+        check(gate == null)
+        require(stage in setOf("preparation", "finalize", "publication"))
+        gate = Gate(stage)
+    }
+
+    fun recordingHeld() = gate?.reached?.isCompleted == true
+
+    fun releaseRecording() {
+        gate?.release?.complete(Unit)
+        gate = null
+    }
+
+    internal suspend fun recordingStage(stage: String) {
+        val current = gate?.takeIf { it.stage == stage } ?: return
+        current.reached.complete(Unit)
+        current.release.await()
+    }
+
+    fun rejectBinding(lens: String?, height: Int?) {
+        rejectedLens = lens
+        rejectedHeight = height
+    }
 
     fun setOrientation(angle: Int?) {
         require(angle == null || angle in 0..359)
@@ -24,7 +57,8 @@ object CameraFixtures {
             id to when (it) {
                 "720p" -> Quality.HD
                 "480p" -> Quality.SD
-                else -> error("Expected a 720p or 480p cap")
+                "1080p" -> Quality.FHD
+                else -> error("Expected a 1080p, 720p or 480p cap")
             }
         }
     }

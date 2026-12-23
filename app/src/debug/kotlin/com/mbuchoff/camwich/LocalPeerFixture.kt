@@ -12,6 +12,7 @@ import com.mbuchoff.camwich.pairing.Pairing
 import com.mbuchoff.camwich.pairing.Role
 import com.mbuchoff.camwich.pairing.Tap
 import com.mbuchoff.camwich.protocol.LiveFrame
+import com.mbuchoff.camwich.protocol.ClipData
 import com.mbuchoff.camwich.protocol.Wire
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -179,12 +180,16 @@ internal class LocalPeerFixture(name: String) : AutoCloseable {
         received.drainTo(packets)
         return JSONArray(packets.map { arrival ->
             val packet = arrival.packet
-            val data = if (packet.type == Wire.Type.CLIP_DATA) JSONObject().put("size", packet.data.size) else packet.json()
+            val data = if (packet.type == Wire.Type.CLIP_DATA) {
+                val clip = ClipData.decode(packet)
+                JSONObject().put("size", packet.data.size).put("clip", clip.clip).put("total", clip.total)
+            } else packet.json()
             JSONObject().put("type", packet.type?.name).put("body", data).put("atMs", arrival.atMs)
         })
     }
 
-    suspend fun frames(count: Int, recording: Boolean, initialTimeUs: Long) {
+    suspend fun frames(count: Int, recording: Boolean, initialTimeUs: Long, skip: Int = 0) {
+        frameNumber += skip
         repeat(count) { step ->
             val seq = ++frameNumber
             val bitmap = Bitmap.createBitmap(320, 180, Bitmap.Config.ARGB_8888)

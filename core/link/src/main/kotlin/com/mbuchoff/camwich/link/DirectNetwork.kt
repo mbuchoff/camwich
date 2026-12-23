@@ -25,7 +25,7 @@ internal enum class DirectHostGroup { LOST, EMPTY, OCCUPIED }
 internal interface DirectPlatform {
     val wifiEnabled: Boolean
     fun close()
-    suspend fun establish(pair: Pairing, simulateAbsent: Boolean): DirectAttempt
+    suspend fun establish(pair: Pairing): DirectAttempt
     suspend fun resetJoinChannel(pair: Pairing)
     suspend fun hostGroup(pair: Pairing, address: InetAddress): DirectHostGroup
     suspend fun recycleEmptyHostGroup(pair: Pairing, onAttempt: () -> Unit): Boolean
@@ -40,12 +40,13 @@ internal class DirectNetwork(private val context: Context, private val event: (S
     private var channel: WifiP2pManager.Channel? = null
     private var channelGeneration = 0
     private var lastState: String? = null
+    private var joinOutstanding = false
 
     init {
         openChannel()
     }
 
-    override val wifiEnabled get() = wifi?.isWifiEnabled == true
+    override val wifiEnabled get() = (wifi?.isWifiEnabled == true).also { if (!it) joinOutstanding = false }
 
     private fun openChannel() {
         val generation = ++channelGeneration
@@ -66,32 +67,37 @@ internal class DirectNetwork(private val context: Context, private val event: (S
         channel = null
     }
 
-    override suspend fun establish(pair: Pairing, simulateAbsent: Boolean): DirectAttempt {
+    override suspend fun establish(pair: Pairing): DirectAttempt {
         val operation = if (pair.host) "Direct host" else "Direct join"
-        if (simulateAbsent) {
-            leave(pair)
-            event("Direct join simulated absent group")
-            awaitDirectGroupAddress { DirectGroupProgress(null, matchingJoiner = false) }
-            event("Direct join timed out")
-            return DirectAttempt.GroupAbsentTimeout
-        }
         val initial = observe(pair, operation)
-        initial.address?.let { return DirectAttempt.Ready(it) }
-        if (initial.group == Group.OTHER) return DirectAttempt.Retry
+        initial.address?.let {
+            if (!pair.host) joinOutstanding = false
+            return DirectAttempt.Ready(it)
+        }
         if (initial.group == Group.MATCHING) {
-            // Android can publish the group before its connection information is ready.
-            // A second createGroup/connect call would compete with that group.
-            delay(150)
-            val settled = observe(pair, operation)
-            settled.address?.let { return DirectAttempt.Ready(it) }
-            if (settled.group == Group.OTHER) return DirectAttempt.Retry
+            val address = awaitDirectGroupAddress { observe(pair, operation).progress }
+            if (address != null) {
+                if (!pair.host) joinOutstanding = false
+                return DirectAttempt.Ready(address)
+            }
+            return DirectAttempt.Retry
+        }
+        if (initial.group != Group.ABSENT) return DirectAttempt.Retry
+        if (!pair.host && joinOutstanding) {
+            cancelJoin()
+            return if (joinOutstanding) DirectAttempt.GroupAbsentTimeout else DirectAttempt.Retry
         }
 
         // The credentials exchanged by NFC let the joiner skip the system peer picker and confirmation.
         val config = WifiP2pConfig.Builder().setNetworkName(pair.network).setPassphrase(pair.password).build()
         event("$operation requested")
         val success = action(operation) { ch, cb ->
-            if (pair.host) manager.createGroup(ch, config, cb) else manager.connect(ch, config, cb)
+            if (pair.host) {
+                manager.createGroup(ch, config, cb)
+            } else {
+                joinOutstanding = true
+                manager.connect(ch, config, cb)
+            }
         }
         if (!success) {
             event("$operation refused")
@@ -109,6 +115,7 @@ internal class DirectNetwork(private val context: Context, private val event: (S
             }
         )
         if (established != null) {
+            if (!pair.host) joinOutstanding = false
             event("$operation group ready")
             return DirectAttempt.Ready(established)
         }
@@ -207,7 +214,8 @@ internal class DirectNetwork(private val context: Context, private val event: (S
     }
 
     override suspend fun cancelJoin() {
-        if (action("Direct join cancellation") { ch, cb -> manager.cancelConnect(ch, cb) }) {
+        if (joinOutstanding && action("Direct join cancellation") { ch, cb -> manager.cancelConnect(ch, cb) }) {
+            joinOutstanding = false
             event("Direct join cancellation acknowledged")
         }
     }

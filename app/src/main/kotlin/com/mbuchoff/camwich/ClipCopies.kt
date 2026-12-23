@@ -8,6 +8,8 @@ import java.security.MessageDigest
 
 internal class ClipCopies(
     private val directory: File,
+    private val maxBytes: Long = MAX_BYTES,
+    private val maxClips: Int = MAX_CLIPS,
     private val availableBytes: () -> Long = { StatFs(directory.path).availableBytes }
 ) {
     init {
@@ -42,9 +44,12 @@ internal class ClipCopies(
         }?.forEach(File::delete)
     }
 
-    fun isTemporary(total: Long) = total > MAX_BYTES
+    fun isTemporary(total: Long) = total > maxBytes
 
-    fun append(ref: ClipRef, chunk: ClipData): Progress {
+    fun append(
+        ref: ClipRef, chunk: ClipData, selectedAt: Long = System.currentTimeMillis(),
+        activeViewer: () -> ClipRef? = { null }
+    ): Progress {
         val temporary = isTemporary(chunk.total)
         val (file, partial) = paths(ref, temporary)
         if (chunk.total == 0L) {
@@ -65,20 +70,20 @@ internal class ClipCopies(
         val received = chunk.offset + chunk.data.size
         if (received != chunk.total) return Progress(percent = (received.toDouble() / chunk.total * 100).toInt())
         check(partial.renameTo(file))
-        file.setLastModified(System.currentTimeMillis())
-        if (!temporary) prune(file)
-        return Progress(file = file)
+        file.setLastModified(selectedAt)
+        if (!temporary) prune(activeViewer()?.let { paths(it, temporary = false).first })
+        return Progress(file = file.takeIf(File::isFile), percent = 100)
     }
 
-    private fun prune(keep: File) {
-        var count = 1
-        var size = keep.length()
-        val other = directory.listFiles().orEmpty()
-            .filter { it != keep && it.name.startsWith("copy-") && it.extension == "mp4" }
-            .sortedByDescending(File::lastModified)
-        for (file in other) {
+    private fun prune(watching: File?) {
+        var count = 0
+        var size = 0L
+        val files = directory.listFiles().orEmpty()
+            .filter { it.name.startsWith("copy-") && it.extension == "mp4" }
+            .sortedWith(compareByDescending<File> { it == watching }.thenByDescending(File::lastModified))
+        for (file in files) {
             val extra = file.length()
-            if (count >= MAX_CLIPS || extra > MAX_BYTES - size) {
+            if (count >= maxClips || extra > maxBytes - size) {
                 file.delete()
             } else {
                 count++

@@ -7,6 +7,14 @@ import androidx.camera.core.DynamicRange
 import androidx.camera.video.Recorder
 
 internal object CameraOptions {
+    fun <T> bind(lens: Lens, bind: () -> T): T {
+        check(lens.id != CameraFixtures.rejectedLens && lens.mode.height != CameraFixtures.rejectedHeight)
+        return bind()
+    }
+
+    suspend fun recordingStage(stage: String) = CameraFixtures.recordingStage(stage)
+    fun freeBytes(library: ClipLibrary): Long = if (CameraFixtures.storageFull) 0 else library.freeBytes
+
     @SuppressLint("RestrictedApi")
     fun profile(id: String, info: CameraInfo): CameraProfile? {
         val cap = CameraFixtures.qualityCap ?: return null
@@ -14,8 +22,11 @@ internal object CameraOptions {
         // Emulator cameras can support SD through the codec even with only an HD camcorder profile.
         val source = Recorder.VIDEO_CAPABILITIES_SOURCE_CODEC_CAPABILITIES
         val capabilities = Recorder.getVideoCapabilities(info, source)
-        val video = capabilities.getProfiles(cap.second, DynamicRange.SDR)?.defaultVideoProfile ?: return null
-        return CameraProfile(cap.second, Size(video.width, video.height), source)
+        val video = capabilities.getProfiles(cap.second, DynamicRange.SDR)?.defaultVideoProfile
+        val size = video?.let { Size(it.width, it.height) } ?: if (cap.second == androidx.camera.video.Quality.FHD) {
+            Size(1920, 1080)
+        } else return null
+        return CameraProfile(cap.second, size, source)
     }
 
     fun startOrientation(consumer: (Int) -> Unit) {

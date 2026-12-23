@@ -44,12 +44,13 @@ internal fun ClipsScreen(session: SessionState, media: MediaState, modifier: Mod
                     LaunchedEffect(media.clips.size) { CamwichSession.active?.nextClips() }
                 }
                 Surface(
-                    modifier = Modifier.fillMaxWidth().clickable { CamwichSession.active?.selectClip(item.ref) },
+                    modifier = Modifier.fillMaxWidth().clickable(enabled = session.linked || accessible) { CamwichSession.active?.selectClip(item.ref) },
                     color = MaterialTheme.colorScheme.surfaceVariant
                 ) {
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                        val image = remember(item.thumbnail) {
-                            item.thumbnail?.let { BitmapFactory.decodeByteArray(it, 0, it.size)?.asImageBitmap() }
+                        val thumbnail = media.thumbnails[item.ref]
+                        val image = remember(thumbnail) {
+                            thumbnail?.let { BitmapFactory.decodeByteArray(it, 0, it.size)?.asImageBitmap() }
                         }
                         Box(Modifier.size(width = 96.dp, height = 54.dp)) {
                             image?.let { Image(it, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.matchParentSize()) }
@@ -83,4 +84,5 @@ internal fun MediaHeader(title: String, session: SessionState, media: MediaState
             TextButton(onClick = { CamwichSession.active?.openLatestClip() }) { Text("Replay") }
         }
     }
+    SessionWarnings(session)
 }

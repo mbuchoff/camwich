@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.SystemClock
 import com.mbuchoff.camwich.camera.CameraFixtures
+import com.mbuchoff.camwich.link.LocalDirectFixture
 import com.mbuchoff.camwich.pairing.Tap
 import com.mbuchoff.camwich.pairing.Role
 import kotlinx.coroutines.CoroutineScope
@@ -90,7 +91,7 @@ class DebugControl : BroadcastReceiver() {
                 "simulate-absent-join" -> {
                     val count = intent.getIntExtra("count", 5).coerceIn(0, 15)
                     check(count == 0 || (active.isDirectJoiner() && CamwichSession.state.value.linked))
-                    SessionLimits.absentJoinAttempts.set(count)
+                    LocalDirectFixture.absentJoinAttempts.set(count)
                     if (count > 0) active.closeConnection()
                     "ok"
                 }
