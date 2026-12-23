@@ -95,14 +95,19 @@ class Device:
     def fresh_events(self, text):
         return self.events().removeprefix(text)
 
-    def tap_text(self, label):
-        hierarchy = self.adb("exec-out", "uiautomator", "dump", "/dev/tty")
+    def hierarchy(self):
+        return self.adb("exec-out", "uiautomator", "dump", "/dev/tty")
+
+    def text_center(self, label):
         pattern = rf'text="{re.escape(label)}"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"'
-        match = re.search(pattern, hierarchy)
+        match = re.search(pattern, self.hierarchy())
         if not match:
             raise RuntimeError(f"Camwich UI control missing: {label}")
         l, t, r, b = map(int, match.groups())
-        self.shell("input", "tap", str((l + r) // 2), str((t + b) // 2))
+        return str((l + r) // 2), str((t + b) // 2)
+
+    def tap_text(self, label):
+        self.shell("input", "tap", *self.text_center(label))
 
 
 def wait(description, predicate, seconds=8):
@@ -216,6 +221,64 @@ def replacement(dev):
     dev.send("ANSWER", dict(id=stop["id"], ok=True, clip="1000-1"), peer=OTHER)
     assert dev.state()["screen"] == "LIVE"
     print("PASS new pair, old pin refused, actual version prompt and stale STOP reply ignored", flush=True)
+
+
+def open_forget_confirmation(dev, *, reader=True):
+    dev.launch()
+    saved = dev.tap(reader=reader)["pair"]
+    dev.link()
+    dev.close_peer()
+    x, y = dev.text_center(dev.state()["headline"])
+    dev.shell("input", "swipe", x, y, x, y, "850")
+    assert 'text="Forget pairing?"' in dev.hierarchy(), "The Forget pairing confirmation did not open"
+    return saved
+
+
+def reopen_link_under_forget_confirmation(dev, saved):
+    before = dev.events()
+    assert dev.link()["pair"] == saved
+    wait("Live view behind the confirmation", lambda: "ui screen=live linked=true" in dev.fresh_events(before))
+    assert 'text="Forget pairing?"' in dev.hierarchy(), "The Forget pairing confirmation closed on relink"
+
+
+def confirm_forget(dev):
+    dev.tap_text("Forget pairing")
+    assert 'text="Forget pairing?"' not in dev.hierarchy(), "Pressing Forget pairing left its confirmation open"
+    result = dev.state()
+    assert result.get("pair") is None and not result["linked"], "Forget pairing left a saved pair or link"
+    wait("the partner to observe the connection close", lambda: dev.data("virtual-peer")["status"].startswith("closed"))
+
+
+def forget_pairing(dev):
+    open_forget_confirmation(dev)
+    confirm_forget(dev)
+    print("PASS Confirming Forget pairing clears this phone's saved pair while it stays unlinked", flush=True)
+
+    saved = open_forget_confirmation(dev)
+    reopen_link_under_forget_confirmation(dev, saved)
+    confirm_forget(dev)
+    print("PASS Confirming Forget pairing clears this phone's saved pair if the phones relink while the dialog is open", flush=True)
+
+    saved = open_forget_confirmation(dev, reader=False)
+    reopen_link_under_forget_confirmation(dev, saved)
+    wait("camera ready", lambda: "ready=true" in dev.hook("state"))
+    dev.send("COMMAND", dict(id=1, do="rec"))
+    assert dev.outgoing("ANSWER", lambda row: row["id"] == 1)["body"]["ok"]
+    wait("Camera phone recording", lambda: dev.state()["rec"])
+    dev.tap_text("Forget pairing")
+    dialog = dev.hierarchy()
+    assert 'text="Forget pairing?"' in dialog and "Stop and save before forgetting pairing." in dialog
+    current = dev.state()
+    assert current["rec"] and current["linked"] and current["pair"] == saved
+    dev.send("COMMAND", dict(id=2, do="stop"))
+    stopped = dev.outgoing("ANSWER", lambda row: row["id"] == 2)["body"]
+    assert stopped["ok"]
+    try:
+        confirm_forget(dev)
+    finally:
+        dev.hook("delete-test-clip", clip=stopped["clip"])
+    print("PASS When REC starts with Forget pairing open, confirming keeps it open and asks to stop and save. "
+          "After STOP, confirming in the same dialog clears this phone's pair", flush=True)
 
 
 def fixture_clip(output):
@@ -475,7 +538,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--apk", type=Path)
     parser.add_argument("--tap-history", type=Path, help="Optional historical prompt tap trace from the acceptance plan")
-    cases = ("replay", "swap", "partner", "catalog", "retap", "lens", "audio")
+    cases = ("replay", "swap", "partner", "forget", "catalog", "retap", "lens", "audio")
     parser.add_argument("--cases", nargs="+", default=cases, choices=cases)
     args = parser.parse_args()
     if not re.fullmatch(r"emulator-\d+", args.serial):
@@ -498,6 +561,8 @@ def main():
                 swaps(dev)
             elif case == "partner":
                 replacement(dev)
+            elif case == "forget":
+                forget_pairing(dev)
             elif case == "catalog":
                 catalog(dev)
             elif case == "retap":

@@ -97,6 +97,7 @@ class MainActivity : ComponentActivity() {
             val replayState = rememberSaveableStateHolder()
             BackHandler(media.screen != RemoteScreen.LIVE) { CamwichSession.active?.leaveMedia() }
             var forget by remember { mutableStateOf(false) }
+            var forgetError by remember { mutableStateOf<String?>(null) }
             val surface = colorResource(R.color.camwich_surface)
             val dark = isSystemInDarkTheme()
             val colors = remember(dark, surface) {
@@ -135,7 +136,12 @@ class MainActivity : ComponentActivity() {
                                 else -> state.headline
                             },
                             modifier = if (state.canForget) Modifier.combinedClickable(
-                                onClick = {}, onLongClick = { forget = true }, onLongClickLabel = "Forget pairing"
+                                onClick = {},
+                                onLongClick = {
+                                    forgetError = null
+                                    forget = true
+                                },
+                                onLongClickLabel = "Forget pairing"
                             ) else Modifier,
                             style = MaterialTheme.typography.titleLarge,
                             textAlign = TextAlign.Center
@@ -157,11 +163,12 @@ class MainActivity : ComponentActivity() {
                     AlertDialog(
                         onDismissRequest = { forget = false },
                         title = { Text("Forget pairing?") },
-                        text = { Text("Tap the phones together again to make a new pair.") },
+                        text = { Text(forgetError ?: "Tap the phones together again to make a new pair.") },
                         confirmButton = {
                             TextButton(onClick = {
-                                forget = false
-                                CamwichSession.active?.forgetPairing()
+                                val session = CamwichSession.active
+                                val error = if (session == null) "Could not forget pairing. Try again." else session.forgetPairing()
+                                if (error == null) forget = false else forgetError = error
                             }) { Text("Forget pairing") }
                         },
                         dismissButton = { TextButton(onClick = { forget = false }) { Text("Cancel") } }

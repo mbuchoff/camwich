@@ -296,16 +296,24 @@ class CamwichSession : LifecycleService() {
         }
     }
 
-    internal fun forgetPairing() {
-        if (!acceptingTap() || localRecording() || !savePair(null)) return
+    internal fun forgetPairing(): String? {
+        if (stopReason != null || !onScreen.value || !state.value.nfcReady) {
+            return "Could not forget pairing. Try again."
+        }
+        if (localRecording()) return "Stop and save before forgetting pairing."
+        if (!savePair(null)) return "Could not forget pairing. Try again."
+        state.value = SessionState()
         scope.launch {
             direct?.usePair(null)
+            camera?.close()
+            camera = null
             releaseWakeLock()
             tapped = false
             versionMismatch = false
             state.value = SessionState(nfcReady = true)
             showUnpairedWifiState()
         }
+        return null
     }
 
     private fun hello(): Wire.Packet {
