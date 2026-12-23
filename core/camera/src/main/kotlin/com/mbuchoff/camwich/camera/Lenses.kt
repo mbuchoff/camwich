@@ -21,6 +21,29 @@ data class VideoMode(val width: Int, val height: Int, val fps: Int) {
 
 internal data class CameraProfile(val quality: Quality, val size: android.util.Size, val source: Int)
 
+internal data class CameraOptics(val focalLength: Float, val sensorWidth: Float, val sensorHeight: Float) {
+    val equivalentFocalLength get() = focalLength * 43.27f / hypot(sensorWidth, sensorHeight)
+}
+
+internal data class RearLensPreset(val id: String, val label: String, val zoom: Float, val physicalCamera: String?)
+
+internal fun CameraOptics.rearLensPreset(
+    physicalId: String,
+    main: CameraOptics,
+    zoomRange: ClosedFloatingPointRange<Float>
+): RearLensPreset {
+    val zoom = (equivalentFocalLength / main.equivalentFocalLength).coerceIn(zoomRange)
+    return when {
+        zoom < 0.8f -> RearLensPreset("ultrawide", "Ultrawide", zoom, physicalId)
+        zoom < 1.5f -> RearLensPreset("main", "Main", zoom, physicalId)
+        // Camera metadata can list a 2x crop of the main optic as another camera.
+        zoom == 2f && focalLength == main.focalLength &&
+            sensorWidth * 2f == main.sensorWidth && sensorHeight * 2f == main.sensorHeight ->
+            RearLensPreset("telephoto", "2x", zoom, null)
+        else -> RearLensPreset("telephoto", "Telephoto", zoom, physicalId)
+    }
+}
+
 data class Lens(
     val id: String,
     val label: String,
@@ -72,31 +95,29 @@ internal class Lenses(context: Context) {
                 add(lens("front", "Front", 1f, null))
                 continue
             }
-            val base = equivalentFocalLength(chars)
+            val base = optics(chars)
             val zoomRange = chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) ?: Range(1f, 1f)
             val physical = chars.physicalCameraIds.mapNotNull { physicalId ->
-                equivalentFocalLength(cameras.getCameraCharacteristics(physicalId))?.let { physicalId to it }
-            }.sortedBy { it.second }
+                optics(cameras.getCameraCharacteristics(physicalId))?.let { physicalId to it }
+            }.sortedBy { it.second.equivalentFocalLength }
             if (base == null || physical.isEmpty()) {
                 add(lens("main", "Back", 1f, null))
                 continue
             }
-            for ((physicalId, focalLength) in physical) {
-                val nominal = zoomRange.clamp(focalLength / base)
-                val zoom = zoomRange.clamp(saved.getFloat("zoom:$physicalId", nominal))
-                val (lensId, label) = when {
-                    nominal < 0.8f -> "ultrawide" to "Ultrawide"
-                    nominal < 1.5f -> "main" to "Main"
-                    else -> "telephoto" to "Telephoto"
-                }
-                add(lens(lensId, label, zoom, physicalId))
+            val presets = physical.map { (physicalId, optics) ->
+                optics.rearLensPreset(physicalId, base, zoomRange.lower..zoomRange.upper)
+            }
+            for (preset in presets.sortedBy { it.physicalCamera == null }) {
+                val zoom = preset.physicalCamera?.let { zoomRange.clamp(saved.getFloat("zoom:$it", preset.zoom)) }
+                    ?: preset.zoom
+                add(lens(preset.id, preset.label, zoom, preset.physicalCamera))
             }
         }
     }.distinctBy { it.id }
 
-    private fun equivalentFocalLength(camera: CameraCharacteristics): Float? {
+    private fun optics(camera: CameraCharacteristics): CameraOptics? {
         val lens = camera.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: return null
         val sensor = camera.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE) ?: return null
-        return lens * 43.27f / hypot(sensor.width, sensor.height)
+        return CameraOptics(lens, sensor.width, sensor.height)
     }
 }

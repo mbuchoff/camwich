@@ -123,6 +123,11 @@ class DebugControl : BroadcastReceiver() {
                     "ready=${state.cameraReady} role=${state.role?.wire} rec=${state.recording} ms=${state.recMs} " +
                         "lens=${state.lens} jpeg=${CamwichSession.frame.value?.size ?: 0} clip=${state.lastClip} error=${state.error}"
                 }
+                "lens-state" -> {
+                    val state = CamwichSession.state.value
+                    val choices = state.lensButtons.joinToString("|") { "${it.id}:${it.label}:${it.zoom}" }
+                    "lens=${state.lens} zoom=${state.zoom} choices=$choices"
+                }
                 else -> "unknown operation"
             }
         }.getOrElse { "refused: ${it.javaClass.simpleName}" }
