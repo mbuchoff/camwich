@@ -27,6 +27,10 @@ Videos are saved on the camera phone in **Movies/Camwich**. Manage them in Photo
 
 Replay opens when a routine ends while the remote is showing Live. In Replay or Clips, use **Replay** to switch to the newest clip. Step forward or backward one frame or hold a frame control to repeat. Pinch and pan to inspect the image, then double-tap to reset. Sound is available at 1× after the full clip arrives.
 
+## Known limitations
+
+When the Pixel 7's screen turns off while filming, the recording may skip about a tenth of a second of video once. Letting the camera phone's screen turn off before pressing **REC** on the remote should avoid the skip.
+
 ## Pairing and connection
 
 A physical tap while Camwich shows the pairing prompt is the confirmation. Pairing exchanges SHA-256 fingerprints of the phones' public keys and gives the joining phone the credentials for a dedicated Wi-Fi Direct group. Later taps between the paired phones reuse the saved credentials. All app traffic uses mutual TLS 1.3 pinned to those fingerprints, so access to the Wi-Fi Direct group alone does not grant access to Camwich.
