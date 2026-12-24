@@ -185,7 +185,7 @@ internal class ClipMedia(
                 spool.close()
             }
             if (detailsUnavailable) {
-                // The idle Status does not have an authoritative clip ID for this save.
+                updateRecent(recentId, refresh = false)
                 if (!unresolvedSave) {
                     unresolvedSave = true
                     fetchList(first = true)
@@ -194,15 +194,15 @@ internal class ClipMedia(
         }
     }
 
-    private fun updateRecent(id: String?) {
+    private fun updateRecent(id: String?, refresh: Boolean = true) {
         val previous = reportedRecent
         reportedRecent = id
-        if (id == null && previous != null) fetchList(first = true)
+        if (refresh && id == null && previous != null) fetchList(first = true)
         if (id != null) {
             val next = ClipRef(peerId ?: return, id)
             if (currentState.value.recent != next) {
                 currentState.update { it.copy(recent = next) }
-                fetchList(first = true)
+                if (refresh) fetchList(first = true)
             }
         }
     }

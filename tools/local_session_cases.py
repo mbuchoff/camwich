@@ -731,7 +731,7 @@ def camera_ready_and_recovery(dev):
     previous = dev.hook("virtual-latest-clip")
     saved = []
     dev.hook("rec")
-    wait("recording before Camera interruption", lambda: dev.state()["rec"])
+    dev.outgoing("STATUS", lambda row: row["rec"] and row["recMs"] >= 500)
     try:
         dev.hook("virtual-recording-hold", stage="finalize")
         dev.hook("virtual-lose-camera")

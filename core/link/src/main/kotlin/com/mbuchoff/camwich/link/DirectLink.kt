@@ -54,9 +54,9 @@ class DirectLink(
             return@withLock false
         }
         if (previous == null && pair == null) return@withLock false
-        stopAttempt(departing = !sameNetwork)
+        stopAttempt()
         if (!sameNetwork) {
-            network.leave(previous)
+            network.leave(previous, preserve = pair)
             recovery = DirectRecovery(::directNow)
         }
         current = pair
@@ -87,8 +87,8 @@ class DirectLink(
                         DirectAttempt.Retry
                     }
                     if (attempt is DirectAttempt.Ready) {
-                        val reachedSocket = serve(pair, attempt.address, owner, gen)
-                        unreachableAttempts = if (reachedSocket) 0 else unreachableAttempts + 1
+                        val reachedPeer = serve(pair, attempt.address, owner, gen)
+                        unreachableAttempts = if (reachedPeer) 0 else unreachableAttempts + 1
                         if (!pair.host && unreachableAttempts >= 2) {
                             // Android can report the last group after the host has restarted.
                             event("Direct host socket repeatedly unreachable")
@@ -112,7 +112,7 @@ class DirectLink(
     suspend fun close() {
         try {
             change.withLock {
-                stopAttempt(departing = true)
+                stopAttempt()
                 network.leave(current, drain = true)
                 current = null
             }
@@ -122,14 +122,14 @@ class DirectLink(
         }
     }
 
-    private suspend fun stopAttempt(departing: Boolean) {
+    private suspend fun stopAttempt() {
         generation++
         val interrupted = job
         if (interrupted != null) {
             sockets.close()
             interrupted.cancelAndJoin()
             job = null
-            current?.takeUnless { it.host }?.let { network.cancelJoin(it.takeIf { departing }) }
+            if (current?.host == false) network.cancelJoin()
         }
     }
 
@@ -163,7 +163,7 @@ class DirectLink(
                         break
                     }
                     recovery.hostGroupEmpty(empty = false)
-                    connect(socket, gen, pair)
+                    connect(socket, gen)
                     owner.release(socket)
                 }
             } finally {
@@ -175,7 +175,7 @@ class DirectLink(
             try {
                 val socket = withContext(Dispatchers.IO) { owner.track(tls.connect(raw, address, Wire.PORT)) }
                 try {
-                    connect(socket, gen, pair)
+                    connect(socket, gen)
                 } finally {
                     owner.release(socket)
                 }
@@ -188,9 +188,8 @@ class DirectLink(
         }
     }
 
-    private suspend fun connect(socket: SSLSocket, gen: Int, pair: Pairing): Boolean {
+    private suspend fun connect(socket: SSLSocket, gen: Int): Boolean {
         val connection = PeerConnection(socket)
-        var authenticated = false
         try {
             connection.run(
                 hello(),
@@ -198,8 +197,6 @@ class DirectLink(
                     withContext(Dispatchers.Main.immediate) {
                         val linked = generation == gen && canConnect() && onHello(connection, packet)
                         if (linked) {
-                            authenticated = true
-                            network.authenticated(pair)
                             reconnect.linked()
                             recovery.linked()
                         }
@@ -219,7 +216,7 @@ class DirectLink(
             if (generation == gen) reconnect.linkLost(directNow())
             onDisconnected(connection)
         }
-        return authenticated
+        return connection.receivedHello
     }
 
     fun commandFailed(error: Exception) = reportFailure(ConnectionStage.COMMAND, error)

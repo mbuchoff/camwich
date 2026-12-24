@@ -72,7 +72,7 @@ internal class SessionCommands(
         when (action) {
             "zoom" -> {
                 val request = ++zoomRequest
-                if (finalZoom && zoom == lastZoomRatio) return CommandResult()
+                if (finalZoom && zoom == lastZoomRatio) return CommandResult(skipped = true)
                 while (true) {
                     val now = nowMs()
                     val remaining = 100 - (now - lastZoom)
@@ -81,9 +81,9 @@ internal class SessionCommands(
                         lastZoomRatio = zoom
                         break
                     }
-                    if (!finalZoom) return CommandResult()
+                    if (!finalZoom) return CommandResult(skipped = true)
                     delay(remaining)
-                    if (peer !== connection || request != zoomRequest) return CommandResult()
+                    if (peer !== connection || request != zoomRequest) return CommandResult(skipped = true)
                 }
             }
             "lens" -> invalidatePendingZoom()
@@ -191,5 +191,6 @@ internal class SessionCommands(
 internal data class CommandResult(
     val error: String? = null,
     val clip: String? = null,
-    val afterReply: (() -> Unit)? = null
+    val afterReply: (() -> Unit)? = null,
+    val skipped: Boolean = false
 )

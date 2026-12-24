@@ -26,6 +26,8 @@ class PeerConnection internal constructor(private val socket: SSLSocket) : Contr
     private val clips = Channel<Wire.Packet>(1)
     private val frame = AtomicReference<Wire.Packet?>()
     private val outgoing = Channel<Unit>(Channel.CONFLATED)
+    internal var receivedHello = false
+        private set
     internal var stage = ConnectionStage.HANDSHAKE
         private set
 
@@ -69,6 +71,7 @@ class PeerConnection internal constructor(private val socket: SSLSocket) : Contr
             Wire.write(output, hello)
             val received = Wire.read(input)
             require(received.type == Wire.Type.HELLO)
+            receivedHello = true
             if (!onHello(received)) return@withContext
             stage = ConnectionStage.PACKET
             coroutineScope {

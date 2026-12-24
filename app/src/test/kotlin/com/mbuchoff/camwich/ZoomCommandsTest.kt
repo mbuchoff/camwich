@@ -69,6 +69,27 @@ class ZoomCommandsTest {
     }
 
     @Test
+    fun `ending a pinch without requesting a different zoom still shows the Camera phone's delayed refusal`() = runBlocking {
+        val sent = mutableListOf<Wire.Packet>()
+        val connection = ControlChannel { sent.add(it) }
+        val commands = SessionCommands({ null }, { error("Unexpected Swap") }, { _, _ -> error("Unexpected inbound command") },
+            nowMs = { 0L })
+        val feedback = CommandFeedback()
+        commands.open(connection)
+        val first = async(start = CoroutineStart.UNDISPATCHED) { commands.send("zoom", zoom = 2f) }
+
+        val final = commands.send("zoom", zoom = 2f, finalZoom = true)
+        feedback.complete(2, "zoom", final.error, skipped = final.skipped)
+        val id = sent.single().json().getLong("id")
+        commands.receive(connection, Wire.packet(Wire.Type.ANSWER,
+            JSONObject().put("id", id).put("ok", false).put("error", "Camera is unavailable")))
+        val refusal = first.await()
+        feedback.complete(1, "zoom", refusal.error, skipped = refusal.skipped)
+
+        assertEquals("Camera is unavailable", feedback.message)
+    }
+
+    @Test
     fun `zoom requests every eight milliseconds send ten zoom commands in each complete second`() = runBlocking {
         var now = 0L
         val sent = mutableListOf<Pair<Long, Wire.Packet>>()

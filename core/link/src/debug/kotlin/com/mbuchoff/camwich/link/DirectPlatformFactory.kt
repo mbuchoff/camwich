@@ -74,7 +74,7 @@ private class LocalDirectNetwork(private val event: (String) -> Unit) : DirectPl
         return result
     }
 
-    override suspend fun cancelJoin(departing: Pairing?) {
+    override suspend fun cancelJoin() {
         LocalDirectFixture.cancel()
         event("Local group cancellation acknowledged elapsedMs=${directNow()}")
     }
@@ -82,7 +82,7 @@ private class LocalDirectNetwork(private val event: (String) -> Unit) : DirectPl
     override suspend fun hostGroup(pair: Pairing, address: InetAddress) = DirectHostGroup.OCCUPIED
     override suspend fun resetJoinChannel(pair: Pairing) = true
     override suspend fun recycleEmptyHostGroup(pair: Pairing, onAttempt: () -> Unit) = false
-    override suspend fun leave(pair: Pairing?, drain: Boolean) = Unit
+    override suspend fun leave(pair: Pairing?, preserve: Pairing?, drain: Boolean) = Unit
     override fun close() = Unit
 }
 

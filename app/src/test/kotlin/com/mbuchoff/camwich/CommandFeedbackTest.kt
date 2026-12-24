@@ -33,4 +33,19 @@ class CommandFeedbackTest {
         feedback.recordingStarted(4)
         assertEquals("This lens is unavailable", feedback.message)
     }
+
+    @Test
+    fun `starting a new recording clears the previous STOP save failure even if that reply arrives late`() {
+        val feedback = CommandFeedback()
+        feedback.complete(1, "stop", "Could not save recording")
+        assertEquals("Could not save recording", feedback.message)
+
+        feedback.recordingStarted(2)
+        assertNull(feedback.message)
+        feedback.complete(2, "stop", "Could not save recording")
+        assertNull(feedback.message)
+
+        feedback.complete(3, "stop", "Could not save recording")
+        assertEquals("Could not save recording", feedback.message)
+    }
 }

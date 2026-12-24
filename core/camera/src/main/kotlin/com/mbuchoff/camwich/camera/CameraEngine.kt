@@ -56,14 +56,21 @@ data class CameraStatus(
     val recordingOutcome: String? = null
 ) {
     fun displayError(): String? {
-        val warning = recordingOutcome ?: error
-        if (recording) return warning
+        if (recording) return error
+        val outcome = when {
+            ready && recordingOutcome == CAMERA_LOST -> CAMERA_RECOVERED
+            ready && recordingOutcome == "$CAMERA_LOST · could not save recording" ->
+                "$CAMERA_RECOVERED · could not save recording"
+            else -> recordingOutcome
+        }
+        val warning = when {
+            error == null -> outcome
+            outcome == null || error == outcome -> error
+            outcome.startsWith("$error · ") -> outcome
+            else -> "$error\n$outcome"
+        }
         if (!ready && canStartFromPeer(warning)) {
             return if (warning == null) "Camera is opening" else "Camera is unavailable · $warning"
-        }
-        if (ready && warning == CAMERA_LOST) return CAMERA_RECOVERED
-        if (ready && warning == "$CAMERA_LOST · could not save recording") {
-            return "$CAMERA_RECOVERED · could not save recording"
         }
         return warning
     }
@@ -77,11 +84,14 @@ data class CameraStatus(
         fun saveFailed(error: String?): Boolean =
             error?.endsWith(SAVE_FAILED, ignoreCase = true) == true
 
-        fun canStartFromPeer(error: String?): Boolean = when (error) {
-            null, "Storage full", "Storage full · could not save recording", "Could not start recording", "Camera preview is unavailable",
-            SAVE_FAILED, CLIP_DETAILS_UNAVAILABLE, CAMERA_RECOVERED, "$CAMERA_RECOVERED · could not save recording" -> true
-            else -> false
-        }
+        fun canStartFromPeer(error: String?): Boolean = error?.lineSequence()?.all { warning ->
+            when (warning) {
+                "Storage full", "Storage full · could not save recording", "Could not start recording",
+                "Camera preview is unavailable", SAVE_FAILED, CLIP_DETAILS_UNAVAILABLE,
+                CAMERA_RECOVERED, "$CAMERA_RECOVERED · could not save recording" -> true
+                else -> false
+            }
+        } ?: true
     }
 }
 

@@ -312,11 +312,12 @@ class CamwichSession : LifecycleService() {
         state.update { it.copy(headline = PAIR_BLOCKED) }
     }
 
-    private fun commandOutcome(number: Long, action: String, error: String?) {
+    private fun commandOutcome(number: Long, action: String, result: CommandResult) {
+        val error = result.error
         if (error == "STOP not confirmed") {
             state.update { it.copy(stopUnconfirmed = true) }
         } else {
-            commandFeedback.complete(number, action, error)
+            commandFeedback.complete(number, action, error, skipped = result.skipped)
             state.update { it.copy(commandError = commandFeedback.message) }
         }
     }
@@ -517,7 +518,7 @@ class CamwichSession : LifecycleService() {
                 action == "swap" || current.role == Role.REMOTE -> commands.send(action, lens, zoom, finalZoom)
                 else -> runCommand(action, pressedAt, lens, zoom)
             }
-            commandOutcome(number, action, result.error)
+            commandOutcome(number, action, result)
             if (action == "stop" && current.role == Role.REMOTE && result.error == null) {
                 state.update { it.copy(stopUnconfirmed = false) }
                 result.clip?.let { media?.finished(it, play = true) }
