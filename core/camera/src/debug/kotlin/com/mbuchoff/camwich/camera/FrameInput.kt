@@ -18,6 +18,8 @@ object CameraFixtures {
     internal var rejectedHeight: Int? = null
     @Volatile var storageFull = false
     @Volatile var failClipPublication = false
+    @Volatile var failingPublicationRow: String? = null
+    @Volatile var failingPublishedMetadata: String? = null
     @Volatile var failCompletionMarker = false
     @Volatile var failingRecoveryRow: String? = null
     @Volatile var failCameraConstruction = false

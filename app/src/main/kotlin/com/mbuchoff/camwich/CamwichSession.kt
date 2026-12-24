@@ -117,8 +117,7 @@ class CamwichSession : LifecycleService() {
     private var tapped = false
     private var versionMismatch = false
     private var commandNumber = 0L
-    private var latestOutcome = 0L
-    private var refusedAction: String? = null
+    private val commandFeedback = CommandFeedback()
 
     override fun onCreate() {
         super.onCreate()
@@ -316,12 +315,9 @@ class CamwichSession : LifecycleService() {
     private fun commandOutcome(number: Long, action: String, error: String?) {
         if (error == "STOP not confirmed") {
             state.update { it.copy(stopUnconfirmed = true) }
-        } else if (number > latestOutcome) {
-            latestOutcome = number
-            if (error != null || refusedAction == action) {
-                refusedAction = action.takeIf { error != null }
-                state.update { it.copy(commandError = error) }
-            }
+        } else {
+            commandFeedback.complete(number, action, error)
+            state.update { it.copy(commandError = commandFeedback.message) }
         }
     }
 
@@ -334,6 +330,7 @@ class CamwichSession : LifecycleService() {
         val changingPartner = pair?.id != next?.id
         pair = next
         if (changingPartner) {
+            commandFeedback.reset(commandNumber)
             media?.forgetPartner()
             frame.value = null
             previousStatus = null
@@ -412,6 +409,7 @@ class CamwichSession : LifecycleService() {
             !savePair(saved.withRole(role, resolved.swaps))) return false
         connected = connection
         commands.open(connection)
+        commandFeedback.reset(commandNumber)
         media?.attach(connection, saved.peer.id, role == Role.CAMERA)
         firstLiveFrame = true
         frame.value = null
@@ -577,6 +575,7 @@ class CamwichSession : LifecycleService() {
         if (current.swaps == Long.MAX_VALUE) return CommandResult("Couldn't save the new role")
         val updated = current.withRole(current.role.other(), current.swaps + 1)
         if (!savePair(updated)) return CommandResult("Couldn't save the new role")
+        commandFeedback.reset(commandNumber)
         commands.invalidatePendingZoom()
         val previousCamera = camera
         camera = null
@@ -599,10 +598,11 @@ class CamwichSession : LifecycleService() {
     }
 
     private fun cameraStatus(status: CameraStatus) {
+        if (status.recording && !state.value.recording) commandFeedback.recordingStarted(commandNumber)
         state.update {
             it.copy(recording = status.recording, recMs = status.recordingMs, lens = status.lens,
-                zoom = status.zoom, cameraReady = status.ready, error = status.error,
-                lastClip = status.lastClip?.id)
+                zoom = status.zoom, cameraReady = status.ready, error = status.displayError(),
+                lastClip = status.lastClip?.id, commandError = commandFeedback.message)
         }
         if (!status.recording && !state.value.linked && state.value.headline == PAIR_BLOCKED) {
             waiting(getSystemService(WifiManager::class.java)?.isWifiEnabled == true)
@@ -621,7 +621,7 @@ class CamwichSession : LifecycleService() {
             .put("rec", status.recording).put("recMs", status.recordingMs)
             .put("lens", status.lens).put("zoom", status.zoom.toDouble())
             .put("lastClip", status.lastClip?.id ?: JSONObject.NULL)
-            .put("error", status.errorForPeer() ?: JSONObject.NULL)))
+            .put("error", status.displayError() ?: JSONObject.NULL)))
     }
 
     private fun lenses(list: List<Lens>, min: Float, max: Float) {
@@ -648,7 +648,14 @@ class CamwichSession : LifecycleService() {
             Wire.Type.COMMAND -> {
                 val receivedAt = System.currentTimeMillis()
                 scope.launch {
-                    runCatching { commands.receive(connection, packet, receivedAt) }.onFailure { connection.close() }
+                    try {
+                        commands.receive(connection, packet, receivedAt)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        direct?.commandFailed(error)
+                        connection.close()
+                    }
                 }
             }
             // Apply a confirmed Swap before the packet after its answer is read.
@@ -667,6 +674,7 @@ class CamwichSession : LifecycleService() {
                 val error = if (status.isNull("error")) null else status.getString("error")
                 val latest = if (status.isNull("lastClip")) null else status.getString("lastClip")
                 val recording = status.getBoolean("rec")
+                if (recording && !state.value.recording) commandFeedback.recordingStarted(commandNumber)
                 val saveFailed = CameraStatus.saveFailed(error)
                 if (!recording && !saveFailed && state.value.recording && latest != null && latest != state.value.lastClip) {
                     replayReceipt("status", latest, log::write)
@@ -679,7 +687,7 @@ class CamwichSession : LifecycleService() {
                         lens = status.getString("lens"), zoom = status.getDouble("zoom").toFloat(),
                         remoteStatusFresh = true,
                         cameraReady = recording || CameraStatus.canStartFromPeer(error),
-                        error = error, lastClip = latest,
+                        error = error, lastClip = latest, commandError = commandFeedback.message,
                         stopUnconfirmed = it.stopUnconfirmed && (recording || latest == null || latest == it.lastClip))
                 }
             }

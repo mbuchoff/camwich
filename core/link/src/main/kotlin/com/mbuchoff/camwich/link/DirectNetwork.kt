@@ -34,8 +34,8 @@ internal interface DirectPlatform {
     fun authenticated(pair: Pairing) = Unit
     suspend fun hostGroup(pair: Pairing, address: InetAddress): DirectHostGroup
     suspend fun recycleEmptyHostGroup(pair: Pairing, onAttempt: () -> Unit): Boolean
-    suspend fun cancelJoin()
-    suspend fun leave(pair: Pairing?)
+    suspend fun cancelJoin(departing: Pairing? = null)
+    suspend fun leave(pair: Pairing?, drain: Boolean = false)
 }
 
 @SuppressLint("MissingPermission")
@@ -47,14 +47,18 @@ internal class DirectNetwork(private val context: Context, private val event: (S
     private var lastState: String? = null
     private val join = DirectJoinCallbacks()
     private val departure = DirectDeparture<WifiP2pGroup> { event("Direct group departure retries exhausted") }
-    private var observedJoin: Pair<String, GroupKey>? = null
-    private var authenticatedJoin: Pair<String, GroupKey>? = null
+    private val ownership = DirectJoinOwnership<GroupKey>()
 
     init {
         openChannel()
     }
 
-    override val wifiEnabled get() = (wifi?.isWifiEnabled == true).also { if (!it) join.resolved() }
+    override val wifiEnabled get() = (wifi?.isWifiEnabled == true).also {
+        if (!it) {
+            join.resolved()
+            ownership.wifiDisabled()
+        }
+    }
 
     private fun openChannel() {
         val generation = ++channelGeneration
@@ -80,13 +84,13 @@ internal class DirectNetwork(private val context: Context, private val event: (S
         val operation = if (pair.host) "Direct host" else "Direct join"
         val initial = observe(pair, operation)
         initial.address?.let {
-            if (!pair.host) join.resolved()
+            if (!pair.host) settleJoin()
             return DirectAttempt.Ready(it)
         }
         if (initial.group == Group.MATCHING) {
             val address = awaitDirectGroupAddress { observe(pair, operation).progress }
             if (address != null) {
-                if (!pair.host) join.resolved()
+                if (!pair.host) settleJoin()
                 return DirectAttempt.Ready(address)
             }
             return DirectAttempt.Retry
@@ -100,7 +104,8 @@ internal class DirectNetwork(private val context: Context, private val event: (S
         // The credentials exchanged by NFC let the joiner skip the system peer picker and confirmation.
         val config = WifiP2pConfig.Builder().setNetworkName(pair.network).setPassphrase(pair.password).build()
         event("$operation requested")
-        val await = if (pair.host) ::awaitDirectAction else join::connect
+        val await: suspend (DirectAction) -> DirectActionReply? = if (pair.host) ::awaitDirectAction
+            else { dispatch -> ownership.connect(pair.id, join, dispatch) }
         val success = action(operation, await) { ch, cb ->
             if (pair.host) {
                 manager.createGroup(ch, config, cb)
@@ -125,7 +130,7 @@ internal class DirectNetwork(private val context: Context, private val event: (S
             }
         )
         if (established != null) {
-            if (!pair.host) join.resolved()
+            if (!pair.host) settleJoin()
             event("$operation group ready")
             return DirectAttempt.Ready(established)
         }
@@ -161,11 +166,19 @@ internal class DirectNetwork(private val context: Context, private val event: (S
         join.reconcileAbsentGroup { reply ->
             manager.requestNetworkInfo(ch) { reply(it?.detailedState == NetworkInfo.DetailedState.IDLE) }
         }
-        if (!join.outstanding) event("Direct join idle with no group")
+        if (!join.outstanding) {
+            ownership.negotiationEnded()
+            event("Direct join idle with no group")
+        }
+    }
+
+    private fun settleJoin() {
+        join.resolved()
+        ownership.negotiationEnded()
     }
 
     override fun authenticated(pair: Pairing) {
-        if (!pair.host) authenticatedJoin = observedJoin?.takeIf { it.first == pair.id }
+        if (!pair.host) ownership.authenticated(pair.id)
     }
 
     override suspend fun hostGroup(pair: Pairing, address: InetAddress): DirectHostGroup {
@@ -210,10 +223,10 @@ internal class DirectNetwork(private val context: Context, private val event: (S
         val address = connection?.groupOwnerAddress?.takeIf {
             connection.groupFormed && connection.isGroupOwner == pair.host && network?.isGroupOwner == pair.host
         }
+        val matchingJoiner = !pair.host && group == Group.MATCHING && network?.isGroupOwner == false
         if (!pair.host && result != null) {
-            val key = network?.groupKey()
-            observedJoin = key?.takeIf { address != null }?.let { pair.id to it }
-            if (key != authenticatedJoin?.second) authenticatedJoin = null
+            ownership.observe(pair.id, network != null, matchingJoiner, network?.groupKey(),
+                formed = connection?.groupFormed == true && !connection.isGroupOwner)
         }
         val ownedCredentials = pair.host && group == Group.MATCHING && network?.isGroupOwner == true &&
             network.passphrase == pair.password
@@ -241,34 +254,44 @@ internal class DirectNetwork(private val context: Context, private val event: (S
             event(state)
             lastState = state
         }
-        val matchingJoiner = !pair.host && group == Group.MATCHING && network?.isGroupOwner == false
         return Observation(
             group, DirectGroupProgress(address, matchingJoiner),
             ownedCredentials && network?.clientList?.isEmpty() == true
         )
     }
 
-    override suspend fun cancelJoin() {
+    override suspend fun cancelJoin(departing: Pairing?) {
+        if (departing != null && ownership.awaitsGroup(departing.id)) {
+            observe(departing, "Direct join departure")
+        }
         if (join.outstanding &&
             action("Direct join cancellation", join::cancel) { ch, cb -> manager.cancelConnect(ch, cb) }
         ) {
+            ownership.negotiationEnded()
             event("Direct join cancellation acknowledged")
         }
     }
 
-    override suspend fun leave(pair: Pairing?) {
-        if (pair == null) return
-        val trusted = authenticatedJoin?.takeIf { it.first == pair.id }?.second
-        if (pair.host || trusted != null) {
-            departure.begin { group ->
-                group.networkName == pair.network && group.isGroupOwner == pair.host &&
-                    if (pair.host) group.passphrase == pair.password else group.groupKey() == trusted
+    override suspend fun leave(pair: Pairing?, drain: Boolean) {
+        if (pair != null && ownership.awaitsGroup(pair.id)) {
+            observe(pair, "Direct join departure")
+            ownership.negotiationEnded()
+        }
+        val matches: ((WifiP2pGroup) -> Boolean)? = pair?.let {
+            { group ->
+                val matching = group.networkName == pair.network && group.isGroupOwner == pair.host
+                val verified = matching && if (pair.host) group.passphrase == pair.password
+                    else ownership.owns(pair.id, group.groupKey())
+                if (matching && !verified) event("Direct group removal blocked by unverified ownership")
+                verified
             }
         }
-        finishDeparture()
+        departure.leave(matches, drain, ::group, ::removeGroup)
     }
 
-    private suspend fun finishDeparture(): Boolean = departure.advance(::group) {
+    private suspend fun finishDeparture(): Boolean = departure.advance(::group, ::removeGroup)
+
+    private suspend fun removeGroup() {
         action("Direct group removal") { ch, cb -> manager.removeGroup(ch, cb) }
     }
 

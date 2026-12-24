@@ -76,6 +76,14 @@ internal object LocalFixtureControl {
                 CameraFixtures.failClipPublication = true
                 "ok"
             }
+            "virtual-fail-publication-row" -> {
+                CameraFixtures.failingPublicationRow = intent.getStringExtra("uri")
+                "ok"
+            }
+            "virtual-fail-published-metadata" -> {
+                CameraFixtures.failingPublishedMetadata = intent.getStringExtra("uri")
+                "ok"
+            }
             "virtual-fail-completion-marker" -> {
                 CameraFixtures.failCompletionMarker = true
                 "ok"

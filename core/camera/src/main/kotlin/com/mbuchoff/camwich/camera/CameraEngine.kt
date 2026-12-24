@@ -52,18 +52,20 @@ data class CameraStatus(
     val zoom: Float = 1f,
     val lastClip: Clip? = null,
     val error: String? = null,
-    val ready: Boolean = false
+    val ready: Boolean = false,
+    val recordingOutcome: String? = null
 ) {
-    fun errorForPeer(): String? {
-        if (recording) return error
-        if (!ready && canStartFromPeer(error)) {
-            return if (error == null) "Camera is opening" else "Camera is unavailable · $error"
+    fun displayError(): String? {
+        val warning = recordingOutcome ?: error
+        if (recording) return warning
+        if (!ready && canStartFromPeer(warning)) {
+            return if (warning == null) "Camera is opening" else "Camera is unavailable · $warning"
         }
-        if (ready && error == CAMERA_LOST) return CAMERA_RECOVERED
-        if (ready && error == "$CAMERA_LOST · could not save recording") {
+        if (ready && warning == CAMERA_LOST) return CAMERA_RECOVERED
+        if (ready && warning == "$CAMERA_LOST · could not save recording") {
             return "$CAMERA_RECOVERED · could not save recording"
         }
-        return error
+        return warning
     }
 
     companion object {
@@ -404,7 +406,7 @@ class CameraEngine(
             is VideoRecordEvent.Start -> {
                 if (stopped) return
                 firstFrameUs = SystemClock.elapsedRealtimeNanos() / 1_000
-                publish(status.copy(recording = true, recordingMs = 0, error = warning))
+                publish(status.copy(recording = true, recordingMs = 0, error = warning, recordingOutcome = null))
                 attempt.timer = scope.launch {
                     while (recording === attempt) {
                         delay(1_000)
@@ -458,7 +460,8 @@ class CameraEngine(
                     if (!stopped) {
                         updateRotation()
                         val lastClip = if (published == null) status.lastClip else published.clip
-                        publish(status.copy(recording = false, recordingMs = 0, lastClip = lastClip, error = error))
+                        publish(status.copy(recording = false, recordingMs = 0, lastClip = lastClip,
+                            error = null, recordingOutcome = error))
                     }
                     attempt.completion.complete(published)
                 }

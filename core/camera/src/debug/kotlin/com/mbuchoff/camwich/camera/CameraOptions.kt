@@ -48,12 +48,22 @@ internal object CameraOptions {
         return delete()
     }
 
-    fun publishClip(update: () -> Int): Int {
+    fun publishClip(uri: Uri, update: () -> Int): Int {
+        if (uri.toString() == CameraFixtures.failingPublicationRow) {
+            throw IllegalStateException("Fixture publication rename failed")
+        }
         if (CameraFixtures.failClipPublication) {
             CameraFixtures.failClipPublication = false
             throw IOException("Fixture publication unavailable")
         }
         return update()
+    }
+
+    fun <T> queryPublishedClip(uri: Uri, query: () -> T): T {
+        if (uri.toString() == CameraFixtures.failingPublishedMetadata) {
+            throw SQLiteException("Fixture published clip metadata unavailable")
+        }
+        return queryClipItem(query)
     }
 
     fun <T> queryClipItem(query: () -> T): T {

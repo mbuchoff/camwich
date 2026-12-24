@@ -54,7 +54,7 @@ class DirectLink(
             return@withLock false
         }
         if (previous == null && pair == null) return@withLock false
-        stopAttempt()
+        stopAttempt(departing = !sameNetwork)
         if (!sameNetwork) {
             network.leave(previous)
             recovery = DirectRecovery(::directNow)
@@ -91,7 +91,7 @@ class DirectLink(
                         unreachableAttempts = if (reachedSocket) 0 else unreachableAttempts + 1
                         if (!pair.host && unreachableAttempts >= 2) {
                             // Android can report the last group after the host has restarted.
-                            event("Dropping a Direct group whose host socket is unreachable")
+                            event("Direct host socket repeatedly unreachable")
                             network.leave(pair)
                             unreachableAttempts = 0
                         }
@@ -112,8 +112,8 @@ class DirectLink(
     suspend fun close() {
         try {
             change.withLock {
-                stopAttempt()
-                network.leave(current)
+                stopAttempt(departing = true)
+                network.leave(current, drain = true)
                 current = null
             }
         } finally {
@@ -122,14 +122,14 @@ class DirectLink(
         }
     }
 
-    private suspend fun stopAttempt() {
+    private suspend fun stopAttempt(departing: Boolean) {
         generation++
         val interrupted = job
         if (interrupted != null) {
             sockets.close()
             interrupted.cancelAndJoin()
             job = null
-            if (current?.host == false) network.cancelJoin()
+            current?.takeUnless { it.host }?.let { network.cancelJoin(it.takeIf { departing }) }
         }
     }
 
@@ -179,7 +179,6 @@ class DirectLink(
                 } finally {
                     owner.release(socket)
                 }
-                true
             } catch (_: java.io.IOException) {
                 // The group is usable before the host starts accepting connections.
                 false
@@ -189,8 +188,9 @@ class DirectLink(
         }
     }
 
-    private suspend fun connect(socket: SSLSocket, gen: Int, pair: Pairing) {
+    private suspend fun connect(socket: SSLSocket, gen: Int, pair: Pairing): Boolean {
         val connection = PeerConnection(socket)
+        var authenticated = false
         try {
             connection.run(
                 hello(),
@@ -198,6 +198,7 @@ class DirectLink(
                     withContext(Dispatchers.Main.immediate) {
                         val linked = generation == gen && canConnect() && onHello(connection, packet)
                         if (linked) {
+                            authenticated = true
                             network.authenticated(pair)
                             reconnect.linked()
                             recovery.linked()
@@ -212,17 +213,24 @@ class DirectLink(
             throw error
         } catch (error: Exception) {
             if (connection.stage != ConnectionStage.PACKET || error !is EOFException) {
-                val failure = redactedConnectionFailure(connection.stage, error)
-                val now = directNow()
-                if (failure != previousFailure || now - previousFailureAt >= 5_000) {
-                    event(failure)
-                    previousFailure = failure
-                    previousFailureAt = now
-                }
+                reportFailure(connection.stage, error)
             }
         } finally {
             if (generation == gen) reconnect.linkLost(directNow())
             onDisconnected(connection)
+        }
+        return authenticated
+    }
+
+    fun commandFailed(error: Exception) = reportFailure(ConnectionStage.COMMAND, error)
+
+    private fun reportFailure(stage: ConnectionStage, error: Exception) {
+        val failure = redactedConnectionFailure(stage, error)
+        val now = directNow()
+        if (failure != previousFailure || now - previousFailureAt >= 5_000) {
+            event(failure)
+            previousFailure = failure
+            previousFailureAt = now
         }
     }
 

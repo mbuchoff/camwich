@@ -95,6 +95,7 @@ internal class ClipMedia(
     private val incomingFile = Mutex()
     private var closing: Job? = null
     private var hadStatus = false
+    private var unresolvedSave = false
     private var reportedRecent: String? = null
     private var lastUnflaggedUs = 0L
     private var lastUnflaggedSequence: Int? = null
@@ -124,6 +125,7 @@ internal class ClipMedia(
             resetSelection()
         } else {
             hadStatus = false
+            unresolvedSave = false
             lastUnflaggedUs = 0
             lastUnflaggedSequence = null
             if (currentState.value.screen == RemoteScreen.PROMPT) currentState.update { it.copy(screen = promptFrom) }
@@ -151,16 +153,19 @@ internal class ClipMedia(
         clearCopyRequest()
         remoteRequest = null
         refreshingRemote.clear()
+        refreshQueued = false
         cameraWork?.cancel()
         cameraWork = null
         pendingThumbnails.clear()
         catalog()
+        drainNextPage()
         if (observed) spool.lostLink()
     }
 
     fun remoteStatus(recording: Boolean, recentId: String?, elapsedMs: Long, saveFailed: Boolean, detailsUnavailable: Boolean) {
         val known = hadStatus
         hadStatus = true
+        if (recording) unresolvedSave = false
         if (recording && !observed) {
             releaseRemembered()
             observed = true
@@ -179,8 +184,13 @@ internal class ClipMedia(
                 observed = false
                 spool.close()
             }
-            updateRecent(recentId)
-            if (detailsUnavailable) fetchList(first = true)
+            if (detailsUnavailable) {
+                // The idle Status does not have an authoritative clip ID for this save.
+                if (!unresolvedSave) {
+                    unresolvedSave = true
+                    fetchList(first = true)
+                }
+            } else updateRecent(recentId)
         }
     }
 
@@ -703,6 +713,7 @@ internal class ClipMedia(
         replayFrom = RemoteScreen.LIVE
         clipBeforeRecording = null
         hadStatus = false
+        unresolvedSave = false
         reportedRecent = null
         lastUnflaggedUs = 0
         lastUnflaggedSequence = null

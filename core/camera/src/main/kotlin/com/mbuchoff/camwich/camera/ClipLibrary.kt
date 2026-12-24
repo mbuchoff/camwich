@@ -129,7 +129,7 @@ class ClipLibrary(
 
     internal fun describePublished(uri: Uri, durationMs: Long): Clip? {
         val dates = runCatching {
-            CameraOptions.queryClipItem {
+            CameraOptions.queryPublishedClip(uri) {
                 resolver.query(uri, DATE_COLUMNS, "$OWNED_PATH AND ${MediaStore.Video.Media.IS_PENDING} = 0",
                     arrayOf(PATH, context.packageName), null)?.use {
                     if (!it.moveToFirst()) return@use null
@@ -145,7 +145,13 @@ class ClipLibrary(
 
     private fun publish(uri: Uri) {
         val values = ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }
-        if (CameraOptions.publishClip { resolver.update(uri, values, null, null) } != 1) {
+        val updated = try {
+            CameraOptions.publishClip(uri) { resolver.update(uri, values, null, null) }
+        } catch (error: IllegalStateException) {
+            // MediaProvider can report a failed file move as IllegalStateException during publication.
+            throw IOException("Could not publish the recording", error)
+        }
+        if (updated != 1) {
             throw IOException("Could not publish the recording")
         }
         completedClips.edit().remove(uri.toString()).apply()
@@ -193,7 +199,7 @@ class ClipLibrary(
         if (error !is IOException && error !is SecurityException && error !is SQLiteException &&
             error !is StaleDataException && error !is IllegalArgumentException
         ) throw error
-        log("$operation unavailable (${error.javaClass.simpleName})")
+        log("$operation unavailable (${(error.cause ?: error).javaClass.simpleName})")
         null
     }
 

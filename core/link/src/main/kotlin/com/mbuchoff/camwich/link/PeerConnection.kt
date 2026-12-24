@@ -19,7 +19,7 @@ fun interface ControlChannel {
     fun sendControl(packet: Wire.Packet): Boolean
 }
 
-internal enum class ConnectionStage { HANDSHAKE, HELLO, PACKET }
+internal enum class ConnectionStage { HANDSHAKE, HELLO, PACKET, COMMAND }
 
 class PeerConnection internal constructor(private val socket: SSLSocket) : ControlChannel {
     private val controls = Channel<Wire.Packet>(64)

@@ -14,7 +14,8 @@ internal object CameraOptions {
     fun freeBytes(library: ClipLibrary): Long = library.freeBytes
     fun markClipComplete(write: () -> Boolean) = write()
     fun deletePendingClip(uri: Uri, delete: () -> Int) = delete()
-    fun publishClip(update: () -> Int) = update()
+    fun publishClip(uri: Uri, update: () -> Int) = update()
+    fun <T> queryPublishedClip(uri: Uri, query: () -> T): T = query()
     fun <T> queryClipItem(query: () -> T): T = query()
     fun profile(id: String, info: CameraInfo): CameraProfile? = null
     fun startOrientation(consumer: (Int) -> Unit) = Unit
