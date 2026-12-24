@@ -5,6 +5,9 @@ import com.mbuchoff.camwich.link.ControlChannel
 import com.mbuchoff.camwich.pairing.Pairing
 import com.mbuchoff.camwich.protocol.Wire
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -15,10 +18,10 @@ internal class SessionCommands(
     private val currentPair: () -> Pairing?,
     private val applySwap: suspend (Pairing) -> CommandResult,
     private val runLocal: suspend (JSONObject, Long) -> CommandResult,
-    private val failure: (String) -> Unit,
     private val nowMs: () -> Long = SystemClock::elapsedRealtime,
     private val reconcile: (ControlChannel) -> Unit = {},
-    private val latchStop: () -> (suspend () -> CommandResult)? = { null }
+    private val admitStop: () -> (suspend () -> CommandResult) = { { CommandResult() } },
+    private val recordingActive: () -> Boolean = { false }
 ) {
     private class Pending(
         val action: String,
@@ -31,14 +34,15 @@ internal class SessionCommands(
     private var peer: ControlChannel? = null
     private var id = 0L
     private var highestReceived = 0L
-    private var preparingRecOn: ControlChannel? = null
+    private var incomingSwap: ControlChannel? = null
     private var lastZoom = -100L
     private var lastZoomRatio: Float? = null
     private var zoomRequest = 0L
-    val swapping get() = outstanding.values.any { it.action == "swap" }
+    val swapping get() = incomingSwap != null || outstanding.values.any { it.action == "swap" }
 
     fun open(connection: ControlChannel) {
         peer = connection
+        incomingSwap = null
         answered.clear()
         lastZoom = -100
         invalidatePendingZoom()
@@ -53,6 +57,7 @@ internal class SessionCommands(
     fun close(connection: ControlChannel) {
         if (peer !== connection) return
         peer = null
+        incomingSwap = null
         answered.clear()
         val pending = outstanding.values.toList()
         outstanding.clear()
@@ -98,9 +103,7 @@ internal class SessionCommands(
             val transmitted = connection.sendControl(Wire.packet(Wire.Type.COMMAND, command))
             val answer = if (transmitted) withTimeoutOrNull(2_000) { result.await() } else null
             if (answer == null && action == "swap" && peer === connection) reconcile(connection)
-            val confirmed = answer ?: CommandResult(if (action == "stop") "STOP not confirmed" else "Command not confirmed")
-            confirmed.error?.let(failure)
-            confirmed
+            answer ?: CommandResult(if (action == "stop") "STOP not confirmed" else "Command not confirmed")
         } finally {
             outstanding.remove(commandId)
         }
@@ -116,42 +119,55 @@ internal class SessionCommands(
         val commandId = body.getLong("id")
         require(commandId > 0)
         when (packet.type) {
-            Wire.Type.COMMAND -> {
-                if (peer !== connection) return
+            Wire.Type.COMMAND -> coroutineScope {
+                if (peer !== connection) return@coroutineScope
                 val fresh = commandId > highestReceived
                 if (fresh) highestReceived = commandId
                 val action = body.optString("do")
-                // A STOP received during REC preparation must survive the link closing.
-                // Capture the result of that recording so the queued reply cannot stop a later one.
-                val stop = if (fresh && action == "stop" && preparingRecOn === connection) latchStop() else null
-                incoming.withLock {
-                    if (peer !== connection) return@withLock
-                    answered[commandId]?.let {
-                        connection.sendControl(it)
-                        return@withLock
-                    }
-                    if (!fresh) {
-                        val expired = JSONObject().put("id", commandId).put("ok", false).put("error", "Command expired")
-                        connection.sendControl(Wire.packet(Wire.Type.ANSWER, expired))
-                        return@withLock
-                    }
-                    val result = if (stop != null) stop() else {
-                        if (action == "rec") preparingRecOn = connection
-                        try {
-                            runLocal(body, receivedAt)
-                        } finally {
-                            preparingRecOn = null
+                // Admit recording operations before waiting for earlier replies. REC reserves its
+                // attempt before suspending; STOP captures that attempt even across a relink.
+                val rec = if (fresh && action == "rec") {
+                    async(start = CoroutineStart.UNDISPATCHED) { runLocal(body, receivedAt) }
+                } else null
+                val stop = if (fresh && action == "stop") admitStop() else null
+                val swap = fresh && action == "swap"
+                val swapError = when {
+                    swap && recordingActive() -> "Stop recording before swapping"
+                    swap && incomingSwap != null -> "Wait for Swap to finish"
+                    else -> null
+                }
+                val ownSwap = swap && swapError == null
+                if (ownSwap) incomingSwap = connection
+                try {
+                    incoming.withLock {
+                        if (peer !== connection) return@withLock
+                        answered[commandId]?.let {
+                            connection.sendControl(it)
+                            return@withLock
                         }
+                        if (!fresh) {
+                            val expired = JSONObject().put("id", commandId).put("ok", false).put("error", "Command expired")
+                            connection.sendControl(Wire.packet(Wire.Type.ANSWER, expired))
+                            return@withLock
+                        }
+                        val result = when {
+                            rec != null -> rec.await()
+                            stop != null -> stop()
+                            swapError != null -> CommandResult(swapError)
+                            else -> runLocal(body, receivedAt)
+                        }
+                        if (peer !== connection) return@withLock
+                        val answer = JSONObject().put("id", commandId).put("ok", result.error == null)
+                        result.error?.let { answer.put("error", it) }
+                        result.clip?.let { answer.put("clip", it) }
+                        val reply = Wire.packet(Wire.Type.ANSWER, answer)
+                        answered[commandId] = reply
+                        if (answered.size > 256) answered.remove(answered.keys.first())
+                        connection.sendControl(reply)
+                        result.afterReply?.invoke()
                     }
-                    if (peer !== connection) return@withLock
-                    val answer = JSONObject().put("id", commandId).put("ok", result.error == null)
-                    result.error?.let { answer.put("error", it) }
-                    result.clip?.let { answer.put("clip", it) }
-                    val reply = Wire.packet(Wire.Type.ANSWER, answer)
-                    answered[commandId] = reply
-                    if (answered.size > 256) answered.remove(answered.keys.first())
-                    connection.sendControl(reply)
-                    result.afterReply?.invoke()
+                } finally {
+                    if (ownSwap && incomingSwap === connection) incomingSwap = null
                 }
             }
             Wire.Type.ANSWER -> {

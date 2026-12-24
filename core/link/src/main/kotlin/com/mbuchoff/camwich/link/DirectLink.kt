@@ -16,6 +16,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.Closeable
+import java.io.EOFException
 import java.net.InetAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
@@ -42,6 +43,8 @@ class DirectLink(
     private val reconnect = ReconnectWindow()
     private var recovery = DirectRecovery(::directNow)
     private var generation = 0
+    private var previousFailure: String? = null
+    private var previousFailureAt = 0L
 
     suspend fun usePair(pair: Pairing?, tapped: Boolean = false): Boolean = change.withLock {
         val previous = current
@@ -70,6 +73,14 @@ class DirectLink(
                     while (!canConnect()) delay(150)
                     val enabled = network.wifiEnabled
                     onWaiting(enabled)
+                    if (enabled && !pair.host && !recovery.recoverJoin {
+                            network.cancelJoin()
+                            network.resetJoinChannel(pair)
+                        }
+                    ) {
+                        delay(350)
+                        continue
+                    }
                     val attempt = if (enabled) {
                         network.establish(pair)
                     } else {
@@ -88,10 +99,8 @@ class DirectLink(
                         unreachableAttempts = 0
                     }
                     if (!pair.host) {
+                        recovery.observeJoin(attempt)
                         network.cancelJoin()
-                        if (recovery.joinTimedOut(attempt == DirectAttempt.GroupAbsentTimeout)) {
-                            network.resetJoinChannel(pair)
-                        }
                     }
                     delay(350)
                 }
@@ -154,7 +163,7 @@ class DirectLink(
                         break
                     }
                     recovery.hostGroupEmpty(empty = false)
-                    connect(socket, gen)
+                    connect(socket, gen, pair)
                     owner.release(socket)
                 }
             } finally {
@@ -166,7 +175,7 @@ class DirectLink(
             try {
                 val socket = withContext(Dispatchers.IO) { owner.track(tls.connect(raw, address, Wire.PORT)) }
                 try {
-                    connect(socket, gen)
+                    connect(socket, gen, pair)
                 } finally {
                     owner.release(socket)
                 }
@@ -180,7 +189,7 @@ class DirectLink(
         }
     }
 
-    private suspend fun connect(socket: SSLSocket, gen: Int) {
+    private suspend fun connect(socket: SSLSocket, gen: Int, pair: Pairing) {
         val connection = PeerConnection(socket)
         try {
             connection.run(
@@ -189,6 +198,7 @@ class DirectLink(
                     withContext(Dispatchers.Main.immediate) {
                         val linked = generation == gen && canConnect() && onHello(connection, packet)
                         if (linked) {
+                            network.authenticated(pair)
                             reconnect.linked()
                             recovery.linked()
                         }
@@ -200,8 +210,16 @@ class DirectLink(
             )
         } catch (error: CancellationException) {
             throw error
-        } catch (_: Exception) {
-            // A bad handshake, malformed envelope, or missing heartbeat ends this connection.
+        } catch (error: Exception) {
+            if (connection.stage != ConnectionStage.PACKET || error !is EOFException) {
+                val failure = redactedConnectionFailure(connection.stage, error)
+                val now = directNow()
+                if (failure != previousFailure || now - previousFailureAt >= 5_000) {
+                    event(failure)
+                    previousFailure = failure
+                    previousFailureAt = now
+                }
+            }
         } finally {
             if (generation == gen) reconnect.linkLost(directNow())
             onDisconnected(connection)
@@ -236,3 +254,6 @@ class DirectLink(
         }
     }
 }
+
+internal fun redactedConnectionFailure(stage: ConnectionStage, error: Exception): String =
+    "Direct connection ended stage=${stage.name.lowercase()} type=${error.javaClass.simpleName.take(64)}"

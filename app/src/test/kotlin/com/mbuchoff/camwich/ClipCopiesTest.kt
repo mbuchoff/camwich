@@ -84,7 +84,7 @@ class ClipCopiesTest {
     }
 
     @Test
-    fun `too little space for a large clip reports the problem without discarding the cache`() {
+    fun `running out of space permits a retry from the saved offset and keeps other cached clips`() {
         var available = 5_000_000_000L
         val copies = ClipCopies(temp.newFolder()) { available }
         val first = ClipRef("a", "small")
@@ -97,9 +97,29 @@ class ClipCopiesTest {
         available = 500_000_000
         val result = copies.append(large, part(large, 1, 3_000_000_000, byteArrayOf(42)))
         assertEquals("Not enough space on this phone", result.error)
-        assertEquals(0L, copies.resume(large))
+        assertTrue(result.retry)
+        assertEquals(1L, copies.resume(large))
         assertContentEquals(byteArrayOf(32), assertNotNull(copies.cached(first)).readBytes())
         assertContentEquals(byteArrayOf(33), assertNotNull(copies.cached(second)).readBytes())
+    }
+
+    @Test
+    fun `restarting Camwich after a background copy is renamed keeps the more recently viewed clip`() {
+        val directory = temp.newFolder()
+        val first = ClipRef("phone", "viewed")
+        val second = ClipRef("phone", "background")
+        val copies = ClipCopies(directory) { 500_000_000 }
+        copies.append(first, part(first, 0, 1, byteArrayOf(1)), selectedAt = 200_000)
+        val interrupted = ClipCopies(directory, rename = { partial, finished ->
+            assertTrue(partial.renameTo(finished))
+            false
+        }) { 500_000_000 }
+        kotlin.test.assertFailsWith<IllegalStateException> {
+            interrupted.append(second, part(second, 0, 1, byteArrayOf(2)), selectedAt = 100_000)
+        }
+        val restarted = ClipCopies(directory, maxClips = 1) { 500_000_000 }
+        assertTrue(restarted.has(first))
+        assertFalse(restarted.has(second))
     }
 
     private fun part(ref: ClipRef, from: Long, total: Long, data: ByteArray) =

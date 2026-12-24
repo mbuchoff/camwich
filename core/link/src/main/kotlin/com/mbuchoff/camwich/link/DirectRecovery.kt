@@ -5,9 +5,20 @@ internal class DirectRecovery(private val nowMs: () -> Long) {
     private var emptySince: Long? = null
     private var hostRecycles = 0
 
-    fun joinTimedOut(groupAbsent: Boolean): Boolean {
-        absentTimeouts = if (groupAbsent) absentTimeouts + 1 else 0
-        if (absentTimeouts < 3) return false
+    val joinResetDue get() = absentTimeouts >= 3
+
+    fun observeJoin(attempt: DirectAttempt): Boolean {
+        when (attempt) {
+            DirectAttempt.GroupAbsentTimeout -> absentTimeouts++
+            DirectAttempt.JoinSettling -> Unit
+            else -> absentTimeouts = 0
+        }
+        return joinResetDue
+    }
+
+    suspend fun recoverJoin(reset: suspend () -> Boolean): Boolean {
+        if (!joinResetDue) return true
+        if (!reset()) return false
         absentTimeouts = 0
         return true
     }

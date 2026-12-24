@@ -20,6 +20,7 @@ import kotlin.coroutines.resume
 internal sealed interface DirectAttempt {
     data class Ready(val address: InetAddress) : DirectAttempt
     data object GroupAbsentTimeout : DirectAttempt
+    data object JoinSettling : DirectAttempt
     data object Retry : DirectAttempt
 }
 
@@ -29,7 +30,8 @@ internal interface DirectPlatform {
     val wifiEnabled: Boolean
     fun close()
     suspend fun establish(pair: Pairing): DirectAttempt
-    suspend fun resetJoinChannel(pair: Pairing)
+    suspend fun resetJoinChannel(pair: Pairing): Boolean
+    fun authenticated(pair: Pairing) = Unit
     suspend fun hostGroup(pair: Pairing, address: InetAddress): DirectHostGroup
     suspend fun recycleEmptyHostGroup(pair: Pairing, onAttempt: () -> Unit): Boolean
     suspend fun cancelJoin()
@@ -44,6 +46,9 @@ internal class DirectNetwork(private val context: Context, private val event: (S
     private var channelGeneration = 0
     private var lastState: String? = null
     private val join = DirectJoinCallbacks()
+    private val departure = DirectDeparture<WifiP2pGroup> { event("Direct group departure retries exhausted") }
+    private var observedJoin: Pair<String, GroupKey>? = null
+    private var authenticatedJoin: Pair<String, GroupKey>? = null
 
     init {
         openChannel()
@@ -71,6 +76,7 @@ internal class DirectNetwork(private val context: Context, private val event: (S
     }
 
     override suspend fun establish(pair: Pairing): DirectAttempt {
+        if (!finishDeparture()) return DirectAttempt.Retry
         val operation = if (pair.host) "Direct host" else "Direct join"
         val initial = observe(pair, operation)
         initial.address?.let {
@@ -87,16 +93,8 @@ internal class DirectNetwork(private val context: Context, private val event: (S
         }
         if (initial.group != Group.ABSENT) return DirectAttempt.Retry
         if (!pair.host && join.outstanding) {
-            val ch = channel
-            if (ch != null) {
-                // Android can have no group while it is still negotiating. Its network state
-                // becomes IDLE when that negotiation ends, even if cancel never replied.
-                join.reconcileAbsentGroup { reply ->
-                    manager.requestNetworkInfo(ch) { reply(it?.detailedState == NetworkInfo.DetailedState.IDLE) }
-                }
-            }
-            if (!join.outstanding) event("Direct join idle with no group")
-            return if (join.outstanding) DirectAttempt.GroupAbsentTimeout else DirectAttempt.Retry
+            reconcileAbsentJoin()
+            return DirectAttempt.JoinSettling
         }
 
         // The credentials exchanged by NFC let the joiner skip the system peer picker and confirmation.
@@ -110,7 +108,11 @@ internal class DirectNetwork(private val context: Context, private val event: (S
                 manager.connect(ch, config, cb)
             }
         }
-        if (!success) return DirectAttempt.Retry
+        if (!success) {
+            return if (!pair.host && join.outstanding && observe(pair, operation).group == Group.ABSENT) {
+                DirectAttempt.GroupAbsentTimeout
+            } else DirectAttempt.Retry
+        }
         var sawOnlyAbsentGroup = initial.group != Group.MATCHING
         var lastGroup: Group? = null
         val established = awaitDirectGroupAddress(
@@ -136,14 +138,34 @@ internal class DirectNetwork(private val context: Context, private val event: (S
         }
     }
 
-    override suspend fun resetJoinChannel(pair: Pairing) {
+    override suspend fun resetJoinChannel(pair: Pairing): Boolean {
         val observation = observe(pair, "Direct join")
+        if (observation.group == Group.UNAVAILABLE) return false
         if (observation.group != Group.ABSENT) {
             event("Direct join recovery skipped group=${observation.group.name.lowercase()}")
-            return
+            return true
+        }
+        if (join.outstanding) {
+            reconcileAbsentJoin()
+            return false
         }
         openChannel()
         event("Direct join recovery channelReady=${channel != null}")
+        return true
+    }
+
+    private suspend fun reconcileAbsentJoin() {
+        val ch = channel ?: return
+        // Android can report no group while negotiating. IDLE indicates settlement even
+        // when a cancellation callback never arrived.
+        join.reconcileAbsentGroup { reply ->
+            manager.requestNetworkInfo(ch) { reply(it?.detailedState == NetworkInfo.DetailedState.IDLE) }
+        }
+        if (!join.outstanding) event("Direct join idle with no group")
+    }
+
+    override fun authenticated(pair: Pairing) {
+        if (!pair.host) authenticatedJoin = observedJoin?.takeIf { it.first == pair.id }
     }
 
     override suspend fun hostGroup(pair: Pairing, address: InetAddress): DirectHostGroup {
@@ -188,6 +210,11 @@ internal class DirectNetwork(private val context: Context, private val event: (S
         val address = connection?.groupOwnerAddress?.takeIf {
             connection.groupFormed && connection.isGroupOwner == pair.host && network?.isGroupOwner == pair.host
         }
+        if (!pair.host && result != null) {
+            val key = network?.groupKey()
+            observedJoin = key?.takeIf { address != null }?.let { pair.id to it }
+            if (key != authenticatedJoin?.second) authenticatedJoin = null
+        }
         val ownedCredentials = pair.host && group == Group.MATCHING && network?.isGroupOwner == true &&
             network.passphrase == pair.password
         val state = buildString {
@@ -230,15 +257,31 @@ internal class DirectNetwork(private val context: Context, private val event: (S
     }
 
     override suspend fun leave(pair: Pairing?) {
-        if (pair != null && group()?.value?.networkName == pair.network) {
-            action("Direct group removal") { ch, cb -> manager.removeGroup(ch, cb) }
+        if (pair == null) return
+        val trusted = authenticatedJoin?.takeIf { it.first == pair.id }?.second
+        if (pair.host || trusted != null) {
+            departure.begin { group ->
+                group.networkName == pair.network && group.isGroupOwner == pair.host &&
+                    if (pair.host) group.passphrase == pair.password else group.groupKey() == trusted
+            }
         }
+        finishDeparture()
     }
 
-    private suspend fun group(): GroupReply? = withTimeoutOrNull(1_000) {
+    private suspend fun finishDeparture(): Boolean = departure.advance(::group) {
+        action("Direct group removal") { ch, cb -> manager.removeGroup(ch, cb) }
+    }
+
+    private fun WifiP2pGroup.groupKey(): GroupKey? {
+        val ownerAddress = owner?.deviceAddress?.takeUnless { it == "02:00:00:00:00:00" }
+        if (networkId < 0 && ownerAddress.isNullOrBlank()) return null
+        return GroupKey(networkId, getInterface(), ownerAddress)
+    }
+
+    private suspend fun group(): DirectGroupReply<WifiP2pGroup>? = withTimeoutOrNull(1_000) {
         val ch = channel ?: return@withTimeoutOrNull null
         suspendCancellableCoroutine { continuation ->
-            manager.requestGroupInfo(ch) { continuation.resume(GroupReply(it)) }
+            manager.requestGroupInfo(ch) { continuation.resume(DirectGroupReply(it)) }
         }
     }
 
@@ -287,5 +330,5 @@ internal class DirectNetwork(private val context: Context, private val event: (S
     private data class Observation(val group: Group, val progress: DirectGroupProgress, val ownedEmptyGroup: Boolean) {
         val address get() = progress.address
     }
-    private class GroupReply(val value: WifiP2pGroup?)
+    private data class GroupKey(val id: Int, val interfaceName: String?, val ownerAddress: String?)
 }

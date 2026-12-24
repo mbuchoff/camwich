@@ -18,15 +18,21 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -34,24 +40,31 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.mbuchoff.camwich.pairing.Role
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 import java.util.Locale
 
 @Composable
 internal fun LiveScreen(
     state: SessionState,
     media: MediaState,
+    frames: StateFlow<ByteArray?>,
+    actions: SessionUiActions,
     fillPreview: Boolean,
     togglePreviewFill: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val bitmap by produceState<ImageBitmap?>(null) {
         decodeLivePreview(
-            CamwichSession.frame,
+            frames,
             decode = { data ->
                 withContext(Dispatchers.Default) {
                     BitmapFactory.decodeByteArray(data, 0, data.size)?.asImageBitmap()
@@ -61,6 +74,32 @@ internal fun LiveScreen(
         )
     }
     val recording = state.recording && (state.role == Role.CAMERA || state.remoteStatusFresh)
+    var viewOptions by rememberSaveable { mutableStateOf(false) }
+    if (viewOptions && state.role == Role.REMOTE) {
+        var selectedZoom by rememberSaveable(state.zoomMin, state.zoomMax) { mutableFloatStateOf(state.zoom) }
+        AlertDialog(
+            onDismissRequest = { viewOptions = false },
+            title = { Text("Live view") },
+            text = {
+                Column {
+                    TextButton(onClick = togglePreviewFill) { Text(if (fillPreview) "Fit picture" else "Fill screen") }
+                    if (state.lens != "front" && state.zoomMin < state.zoomMax) {
+                        Slider(
+                            value = selectedZoom.coerceIn(state.zoomMin, state.zoomMax),
+                            onValueChange = {
+                                selectedZoom = it
+                                actions.action("zoom", zoom = it)
+                            },
+                            onValueChangeFinished = { actions.action("zoom", zoom = selectedZoom, finalZoom = true) },
+                            valueRange = state.zoomMin..state.zoomMax,
+                            modifier = Modifier.semantics { contentDescription = "Camera zoom" }
+                        )
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { viewOptions = false }) { Text("Done") } }
+        )
+    }
     Column(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
             Modifier.fillMaxWidth(),
@@ -68,21 +107,24 @@ internal fun LiveScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(if (state.role == Role.CAMERA) "Camera" else "Remote", style = MaterialTheme.typography.titleLarge)
-            state.peer?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
+            state.peer?.let { Text(it, Modifier.weight(1f).padding(horizontal = 8.dp), style = MaterialTheme.typography.bodyMedium) }
+            if (state.role == Role.REMOTE && bitmap != null) {
+                TextButton(onClick = { viewOptions = true }) { Text("View options") }
+            }
         }
         LivePicture(
             bitmap, state, fillPreview, togglePreviewFill,
-            onZoom = { CamwichSession.active?.action("zoom", zoom = it) },
+            onZoom = { actions.action("zoom", zoom = it) },
             modifier = Modifier.fillMaxWidth().weight(1f),
-            onZoomFinished = { CamwichSession.active?.action("zoom", zoom = it, finalZoom = true) }
+            onZoomFinished = { actions.action("zoom", zoom = it, finalZoom = true) }
         )
-        SessionWarnings(state)
+        SessionWarnings(state, actions::dismissStopWarning)
         if (state.lensButtons.isNotEmpty()) {
             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 state.lensButtons.forEach { lens ->
                     FilterChip(
                         selected = state.lens == lens.id,
-                        onClick = { CamwichSession.active?.action("lens", lens = lens.id) },
+                        onClick = { actions.action("lens", lens = lens.id) },
                         label = { Text(lens.label) },
                         enabled = !recording || (state.lens == "front") == (lens.id == "front")
                     )
@@ -91,14 +133,14 @@ internal fun LiveScreen(
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             Button(
-                onClick = { CamwichSession.active?.action(if (recording) "stop" else "rec") },
+                onClick = { actions.action(if (recording) "stop" else "rec") },
                 enabled = state.linked && (state.role == Role.CAMERA || state.remoteStatusFresh) &&
                     (recording || state.cameraReady)
             ) { Text(if (recording) "STOP" else "REC") }
-            AssistChip(onClick = { CamwichSession.active?.action("swap") }, label = { Text("Swap") }, enabled = !state.recording)
+            AssistChip(onClick = { actions.action("swap") }, label = { Text("Swap") }, enabled = !state.recording)
             if (state.role == Role.REMOTE) {
-                AssistChip(onClick = { CamwichSession.active?.openLatestClip() }, label = { Text("Replay") }, enabled = media.recent != null)
-                AssistChip(onClick = { CamwichSession.active?.openClips() }, label = { Text("Clips") })
+                AssistChip(onClick = actions::openLatestClip, label = { Text("Replay") }, enabled = media.recent != null)
+                AssistChip(onClick = actions::openClips, label = { Text("Clips") })
             }
         }
     }
@@ -168,14 +210,15 @@ internal fun LivePicture(
 }
 
 @Composable
-internal fun SessionWarnings(state: SessionState) {
+internal fun SessionWarnings(state: SessionState, dismissStopWarning: () -> Unit) {
     listOfNotNull(state.error, state.commandError).distinct().forEach {
-        Text(it, style = MaterialTheme.typography.bodyMedium)
+        Text(it, Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodyMedium)
     }
     if (state.stopUnconfirmed) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("STOP not confirmed", style = MaterialTheme.typography.bodyMedium)
-            TextButton(onClick = { CamwichSession.active?.dismissStopWarning() }) { Text("Dismiss") }
+            Text("STOP not confirmed", Modifier.semantics { liveRegion = LiveRegionMode.Assertive },
+                style = MaterialTheme.typography.bodyMedium)
+            TextButton(onClick = dismissStopWarning) { Text("Dismiss") }
         }
     }
 }

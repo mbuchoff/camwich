@@ -1,6 +1,7 @@
 package com.mbuchoff.camwich.pairing
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.os.Build
 import android.provider.Settings
 import android.security.keystore.KeyGenParameterSpec
@@ -52,11 +53,22 @@ class Identity private constructor(val phone: Phone, val key: KeyStore.PrivateKe
     }
 }
 
-class PairStore(context: Context) {
-    private val preferences = context.getSharedPreferences("pair", Context.MODE_PRIVATE)
+class PairStore internal constructor(private val preferences: SharedPreferences) {
+    constructor(context: Context) : this(context.getSharedPreferences("pair", Context.MODE_PRIVATE))
 
-    fun read(): Pairing? = preferences.getString("record", null)?.let(Pairing::restore)
+    fun read(): Pairing? = synchronized(lock) {
+        preferences.getString("record", null)?.let(Pairing::restore)
+    }
 
-    fun write(pair: Pairing?): Boolean =
-        preferences.edit().putString("record", pair?.encode()).commit()
+    fun write(pair: Pairing?): Boolean = synchronized(lock) {
+        val previous = preferences.getString("record", null)
+        val written = preferences.edit().putString("record", pair?.encode()).commit()
+        // A failed disk commit can already have replaced the process's preference cache.
+        if (!written) preferences.edit().putString("record", previous).commit()
+        written
+    }
+
+    private companion object {
+        val lock = Any()
+    }
 }

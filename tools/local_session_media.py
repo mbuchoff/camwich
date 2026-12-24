@@ -228,6 +228,66 @@ def copy_abandon(dev):
         dev.shell("rm", "-f", target)
 
 
+def video_chunk(dev, clip, offset, total, data):
+    key = clip.encode()
+    chunk = bytes([len(key)]) + key + struct.pack(">Bqq", 1, offset, total) + data
+    dev.hook("virtual-send", type="CLIP_DATA", data=base64.b64encode(chunk).decode())
+
+
+def copy_shutdown(dev):
+    dev.launch()
+    partner = dev.tap()["phone"]
+    dev.link()
+    clip, total = "1000-85", 2_000_000_001
+    dev.hook("virtual-open-clip", phone=partner, clip=clip)
+    dev.outgoing("GET", lambda body: body["clip"] == clip and body["part"] == "video")
+    video_chunk(dev, clip, 0, total, b"ab")
+    wait("temporary copy file while viewing", lambda: "temporary-" in dev.shell("run-as", PACKAGE, "ls", "cache/clip-copies"))
+    dev.hook("virtual-copy-append-hold")
+    try:
+        video_chunk(dev, clip, 2, total, b"cd")
+        wait("the second append is held", lambda: dev.hook("virtual-copy-append-held") == "true")
+        events = dev.events()
+        dev.hook("virtual-session-stop")
+        stop = dev.outgoing("COMMAND", lambda row: row["do"] == "stop")["body"]
+        dev.send("ANSWER", dict(id=stop["id"], ok=True))
+        time.sleep(0.45)
+    finally:
+        dev.hook("virtual-copy-append-release")
+    wait("foreground session stopped", lambda: "session stopped reason=notification" in dev.fresh_events(events))
+    assert "temporary-" not in dev.shell("run-as", PACKAGE, "ls", "cache/clip-copies")
+    print("PASS Stop removes the large temporary copy after a held append without reopening Camwich", flush=True)
+
+
+def copy_space_retry(dev):
+    dev.launch()
+    partner = dev.tap()["phone"]
+    dev.link()
+    clip = f"{time.time_ns() // 1_000_000}-86"
+    payload = fixture_clip(dev.output).read_bytes()
+    starting = 4096
+    dev.hook("virtual-open-clip", phone=partner, clip=clip)
+    assert dev.outgoing("GET", lambda body: body["clip"] == clip and body["part"] == "video")["body"]["from"] == 0
+    video_chunk(dev, clip, 0, len(payload), payload[:starting])
+    wait("first chunk written", lambda: ".part" in dev.shell("run-as", PACKAGE, "ls", "cache/clip-copies"))
+    try:
+        dev.hook("virtual-copy-space", bytes=0)
+        video_chunk(dev, clip, starting, len(payload), payload[starting:starting + 4096])
+        wait("not enough space and actionable retry", lambda: all(
+            label in dev.hierarchy() for label in ("Not enough space on this phone", "Retry full replay")))
+    finally:
+        dev.hook("virtual-copy-space")
+    abandoned = dev.outgoing("GET", lambda body: body["clip"] == clip and body["from"] == len(payload))
+    assert abandoned["body"]["part"] == "video"
+    dev.tap_text("Retry full replay")
+    begin = dev.outgoing("GET", lambda body: body["clip"] == clip and body["part"] == "video")["body"]
+    assert begin["from"] == starting, begin
+    for offset in range(starting, len(payload), 4096):
+        video_chunk(dev, clip, offset, len(payload), payload[offset:offset + 4096])
+    wait("full Replay plays when space returns", lambda: 'text="Sound off"' in dev.hierarchy())
+    print("PASS a copy that runs out of space offers Retry and resumes from the saved bytes", flush=True)
+
+
 def media_interruption(dev):
     dev.launch()
     peer = dev.tap()["phone"]

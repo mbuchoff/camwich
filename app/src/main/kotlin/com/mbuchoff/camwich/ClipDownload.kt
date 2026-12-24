@@ -42,7 +42,7 @@ internal class ClipDownload(private val copies: ClipCopies) {
 
         val progress = runCatching { copies.append(ref, chunk, selectedAt, activeViewer) }.getOrElse {
             copies.discardPartial(ref)
-            ClipCopies.Progress(error = "Could not copy this clip")
+            ClipCopies.Progress(error = "Could not copy this clip", retry = true)
         }
         if (progress.file != null || progress.error != null || progress.percent == 100) {
             active = null

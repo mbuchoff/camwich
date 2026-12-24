@@ -80,7 +80,7 @@ private class LocalDirectNetwork(private val event: (String) -> Unit) : DirectPl
     }
 
     override suspend fun hostGroup(pair: Pairing, address: InetAddress) = DirectHostGroup.OCCUPIED
-    override suspend fun resetJoinChannel(pair: Pairing) = Unit
+    override suspend fun resetJoinChannel(pair: Pairing) = true
     override suspend fun recycleEmptyHostGroup(pair: Pairing, onAttempt: () -> Unit) = false
     override suspend fun leave(pair: Pairing?) = Unit
     override fun close() = Unit

@@ -39,7 +39,8 @@ internal data class ViewingClip(
     val full: Uri? = null,
     val percent: Int = 0,
     val error: String? = null,
-    val retry: Boolean = false
+    val retry: Boolean = false,
+    val local: Boolean = false
 )
 
 internal enum class RemoteScreen { LIVE, REPLAY, CLIPS, PROMPT }
@@ -80,8 +81,9 @@ internal class ClipMedia(
     private var failedLocalPage: LocalPage? = null
     private var failedRemotePage: RemotePage? = null
     private var remoteRequest: RemotePage? = null
-    private var refreshingRemote = emptyList<ListedClip>()
+    private val refreshingRemote = mutableListOf<ListedClip>()
     private var refreshQueued = false
+    private var nextPageQueued = false
     private var observed = false
     private var beganOnLink = false
     private var clipBeforeRecording: String? = null
@@ -91,6 +93,7 @@ internal class ClipMedia(
     private val thumbnails = Mutex()
     private val pendingThumbnails = mutableSetOf<ClipRef>()
     private val incomingFile = Mutex()
+    private var closing: Job? = null
     private var hadStatus = false
     private var reportedRecent: String? = null
     private var lastUnflaggedUs = 0L
@@ -99,7 +102,12 @@ internal class ClipMedia(
     private var promptFrom: RemoteScreen = RemoteScreen.LIVE
     private var replayFrom: RemoteScreen = RemoteScreen.LIVE
     private data class LocalPage(val before: String?)
-    private data class RemotePage(val before: String?, val refresh: Boolean, val recentAtStart: ClipRef?)
+    private data class RemotePage(
+        val before: String?,
+        val refresh: Boolean,
+        val recentAtStart: ClipRef?,
+        val refreshThrough: ListedClip? = null
+    )
 
     fun attach(peer: PeerConnection, partnerId: String, isCamera: Boolean) {
         if (peerId != null && peerId != partnerId) resetSelection()
@@ -120,7 +128,7 @@ internal class ClipMedia(
             lastUnflaggedSequence = null
             if (currentState.value.screen == RemoteScreen.PROMPT) currentState.update { it.copy(screen = promptFrom) }
             remoteRequest = null
-            refreshingRemote = emptyList()
+            refreshingRemote.clear()
             fetchList(first = true)
             if (!localCatalogKnown && failedLocalPage == null && localPageJob?.isActive != true) {
                 loadLocalPage(null)
@@ -142,7 +150,7 @@ internal class ClipMedia(
         connection = null
         clearCopyRequest()
         remoteRequest = null
-        refreshingRemote = emptyList()
+        refreshingRemote.clear()
         cameraWork?.cancel()
         cameraWork = null
         pendingThumbnails.clear()
@@ -150,7 +158,7 @@ internal class ClipMedia(
         if (observed) spool.lostLink()
     }
 
-    fun remoteStatus(recording: Boolean, recentId: String?, elapsedMs: Long) {
+    fun remoteStatus(recording: Boolean, recentId: String?, elapsedMs: Long, saveFailed: Boolean, detailsUnavailable: Boolean) {
         val known = hadStatus
         hadStatus = true
         if (recording && !observed) {
@@ -161,15 +169,18 @@ internal class ClipMedia(
             beganOnLink = known && elapsedMs < 150
             spool.begin(beganOnLink)
             firstFlag = true
-        } else if (!recording && observed) {
-            observed = false
-            if (recentId == null || recentId == clipBeforeRecording) {
-                spool.close()
-            } else {
-                finished(recentId, play = true)
-            }
-        } else if (!recording) {
+        } else if (recording) {
+            clipBeforeRecording = recentId
             updateRecent(recentId)
+        } else if (observed && !saveFailed && !detailsUnavailable && recentId != null && recentId != clipBeforeRecording) {
+            finished(recentId, play = true)
+        } else {
+            if (observed) {
+                observed = false
+                spool.close()
+            }
+            updateRecent(recentId)
+            if (detailsUnavailable) fetchList(first = true)
         }
     }
 
@@ -203,11 +214,12 @@ internal class ClipMedia(
 
     fun finished(id: String, play: Boolean) {
         val reference = ClipRef(peerId ?: return, id)
-        if (currentState.value.recent == reference) return
+        if (currentState.value.recent == reference && !observed) return
         val instant = readMedia { spool.finish() }
         observed = false
         releaseRemembered()
         remembered = instant?.let { reference to it }
+        reportedRecent = id
         val automatically = play && currentState.value.screen == RemoteScreen.LIVE
         currentState.update { it.copy(recent = reference) }
         fetchList(first = true)
@@ -251,13 +263,13 @@ internal class ClipMedia(
         leaveViewer()
         val instant = remembered?.takeIf { it.first == ref }?.second
         val sessionId = replaySessions.incrementAndGet()
+        val viewer = ViewingClip(ref, sessionId, instant = instant, local = ref.phoneId == localId)
         currentState.update {
-            it.copy(screen = RemoteScreen.REPLAY, viewing = ViewingClip(ref, sessionId, instant = instant))
+            it.copy(screen = RemoteScreen.REPLAY, viewing = viewer)
         }
         scope.launch {
-            if (ref.phoneId == localId) {
-                val uri = withContext(Dispatchers.IO) { readMedia { library.uri(ref.id) } }
-                setView(ref) { if (uri != null) it.copy(full = uri) else it.copy(error = "This clip was deleted") }
+            if (viewer.local) {
+                loadLocalViewer(viewer)
             } else {
                 incomingFile.withLock { loadRemoteViewer(ref, replaceActive = true) }
             }
@@ -265,8 +277,24 @@ internal class ClipMedia(
     }
 
     fun retryViewer() {
-        val ref = currentState.value.viewing?.takeIf { it.retry }?.ref ?: return
-        scope.launch { incomingFile.withLock { loadRemoteViewer(ref, replaceActive = true) } }
+        val viewer = currentState.value.viewing?.takeIf { it.retry } ?: return
+        scope.launch {
+            if (viewer.local) loadLocalViewer(viewer)
+            else incomingFile.withLock { loadRemoteViewer(viewer.ref, replaceActive = true) }
+        }
+    }
+
+    private suspend fun loadLocalViewer(viewer: ViewingClip) {
+        val result = withContext(Dispatchers.IO) { readMedia { Result.success(library.uri(viewer.ref.id)) } }
+        val uri = result?.getOrNull()
+        setView(viewer.ref) { current ->
+            if (current.sessionId != viewer.sessionId) current
+            else current.copy(full = uri, retry = result == null, error = when {
+                result == null -> "Could not open this clip"
+                uri == null -> "This clip was deleted"
+                else -> null
+            })
+        }
     }
 
     // Called with incomingFile held.
@@ -302,12 +330,16 @@ internal class ClipMedia(
         resumeDownload()
     }
 
-    suspend fun availableOffline(ref: ClipRef): Boolean = remembered?.first == ref || withContext(Dispatchers.IO) {
-        if (ref.phoneId == localId) readMedia { library.uri(ref.id) } != null else copies.has(ref)
+    suspend fun availableOffline(ref: ClipRef): Boolean = ref.phoneId == localId || remembered?.first == ref || withContext(Dispatchers.IO) {
+        copies.has(ref)
     }
 
     fun nextPage() {
         if (currentState.value.screen != RemoteScreen.CLIPS || currentState.value.pageUnavailable) return
+        if (remoteRequest != null || localPageJob?.isActive == true) {
+            nextPageQueued = true
+            return
+        }
         val localFrontier = localClips.lastOrNull().takeIf { localMore }
         val remoteFrontier = remoteClips.lastOrNull().takeIf { remoteMore && connection != null }
         if (remoteFrontier != null && (localFrontier == null || CLIP_ORDER.compare(remoteFrontier, localFrontier) <= 0)) {
@@ -315,6 +347,14 @@ internal class ClipMedia(
         } else if (localFrontier != null && localPageJob?.isActive != true) {
             loadLocalPage(localFrontier.ref.id)
         }
+    }
+
+    private fun drainNextPage() {
+        if (!nextPageQueued || remoteRequest != null || localPageJob?.isActive == true ||
+            currentState.value.pageUnavailable
+        ) return
+        nextPageQueued = false
+        nextPage()
     }
 
     fun retryPages() {
@@ -335,7 +375,9 @@ internal class ClipMedia(
                 val listed = page.take(PAGE_SIZE).map { ListedClip(ClipRef(localId, it.id), it) }
                 localClips = (prefix + listed).distinctBy(ListedClip::ref)
             }
+            localPageJob = null
             catalog()
+            drainNextPage()
         }
     }
 
@@ -378,8 +420,9 @@ internal class ClipMedia(
             return
         }
         val cursor = if (first) null else remoteClips.lastOrNull()?.ref?.id
-        if (first) refreshingRemote = emptyList()
-        requestRemotePage(RemotePage(cursor, first, currentState.value.recent))
+        if (first) refreshingRemote.clear()
+        requestRemotePage(RemotePage(cursor, first, currentState.value.recent,
+            remoteClips.lastOrNull().takeIf { first }))
     }
 
     private fun requestRemotePage(page: RemotePage) {
@@ -407,20 +450,16 @@ internal class ClipMedia(
         val boundary = listed.lastOrNull()
         val more = contents.getBoolean("more") && boundary != null && boundary.ref.id != request.before
         if (request.refresh) {
-            val fresh = (refreshingRemote + listed).distinctBy(ListedClip::ref)
-            if (more && boundary != null && remoteClips.isNotEmpty() &&
-                CLIP_ORDER.compare(boundary, remoteClips.first()) < 0
-            ) {
-                // A full page of newer clips does not yet reach the saved viewing range.
-                refreshingRemote = fresh
+            refreshingRemote.addAll(listed)
+            val through = request.refreshThrough
+            if (more && through != null && CLIP_ORDER.compare(checkNotNull(boundary), through) < 0) {
                 requestRemotePage(request.copy(before = boundary.ref.id))
                 return
             }
-            val suffix = if (more && boundary != null) remoteClips.filter { CLIP_ORDER.compare(it, boundary) > 0 }
-                else emptyList()
-            remoteClips = (fresh + suffix).distinctBy(ListedClip::ref)
-            if (suffix.isEmpty()) remoteMore = more
-            refreshingRemote = emptyList()
+            val fresh = refreshingRemote.distinctBy(ListedClip::ref)
+            remoteClips = fresh
+            remoteMore = more
+            refreshingRemote.clear()
             currentState.update { state ->
                 if (!observed && state.recent == request.recentAtStart) state.copy(recent = fresh.firstOrNull()?.ref) else state
             }
@@ -434,6 +473,7 @@ internal class ClipMedia(
             refreshQueued = false
             fetchList(first = true)
         }
+        drainNextPage()
     }
 
     private fun serveList(link: PeerConnection, packet: Wire.Packet) {
@@ -592,7 +632,7 @@ internal class ClipMedia(
             }
             setView(ref) { current ->
                 current.copy(full = progress.file?.let(Uri::fromFile), percent = progress.percent,
-                    error = progress.error, retry = false)
+                    error = progress.error, retry = progress.retry)
             }
         }
     }
@@ -611,11 +651,15 @@ internal class ClipMedia(
         }
     }
 
-    private fun leaveViewer() {
-        val viewer = currentState.value.viewing ?: return
-        val ref = viewer.ref
+    private fun detachViewer(): ViewingClip? {
+        val viewer = currentState.value.viewing ?: return null
         currentState.update { it.copy(viewing = null) }
         if (viewer.instant !== remembered?.second) viewer.instant?.close()
+        return viewer
+    }
+
+    private fun leaveViewer() {
+        val ref = detachViewer()?.ref ?: return
         scope.launch {
             incomingFile.withLock {
                 if (currentState.value.viewing?.ref != ref) {
@@ -641,11 +685,14 @@ internal class ClipMedia(
         remembered = null
     }
 
-    private fun resetSelection() {
-        leaveViewer()
-        scope.launch {
+    private fun resetSelection(cleanupScope: CoroutineScope = scope): Job {
+        val viewer = detachViewer()
+        val cleanup = cleanupScope.launch {
             incomingFile.withLock {
-                withContext(Dispatchers.IO) { download.cancel() }
+                withContext(Dispatchers.IO) {
+                    download.cancel()
+                    viewer?.ref?.let(copies::releaseViewer)
+                }
                 clearCopyRequest()
             }
         }
@@ -666,25 +713,34 @@ internal class ClipMedia(
         remoteCatalogKnown = false
         failedLocalPage = null
         failedRemotePage = null
-        refreshingRemote = emptyList()
+        refreshingRemote.clear()
         pendingThumbnails.clear()
         remoteMore = false
         localMore = false
         remoteRequest = null
         refreshQueued = false
+        nextPageQueued = false
         currentState.value = MediaState()
+        return cleanup
     }
 
     fun forgetPartner() {
+        clearPartner(scope)
+    }
+
+    private fun clearPartner(cleanupScope: CoroutineScope): Job {
         connection = null
         peerId = null
         cameraWork?.cancel()
         cameraWork = null
         serving?.cancel()
-        resetSelection()
+        return resetSelection(cleanupScope)
     }
 
-    fun close() = forgetPartner()
+    fun close(): Job {
+        // An in-flight append may release the mutex after the service scope is cancelled.
+        return closing ?: clearPartner(CoroutineScope(Dispatchers.Main.immediate)).also { closing = it }
+    }
 
     companion object {
         private const val PAGE_SIZE = 100

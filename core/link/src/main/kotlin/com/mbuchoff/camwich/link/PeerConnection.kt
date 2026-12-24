@@ -19,11 +19,15 @@ fun interface ControlChannel {
     fun sendControl(packet: Wire.Packet): Boolean
 }
 
+internal enum class ConnectionStage { HANDSHAKE, HELLO, PACKET }
+
 class PeerConnection internal constructor(private val socket: SSLSocket) : ControlChannel {
     private val controls = Channel<Wire.Packet>(64)
     private val clips = Channel<Wire.Packet>(1)
     private val frame = AtomicReference<Wire.Packet?>()
     private val outgoing = Channel<Unit>(Channel.CONFLATED)
+    internal var stage = ConnectionStage.HANDSHAKE
+        private set
 
     override fun sendControl(packet: Wire.Packet): Boolean {
         val accepted = controls.trySend(packet).isSuccess
@@ -59,12 +63,14 @@ class PeerConnection internal constructor(private val socket: SSLSocket) : Contr
             socket.soTimeout = 3_000
             socket.startHandshake()
             check(socket.session.protocol == PinnedTls.PROTOCOL)
+            stage = ConnectionStage.HELLO
             val input = DataInputStream(socket.inputStream.buffered())
             val output = DataOutputStream(socket.outputStream.buffered())
             Wire.write(output, hello)
             val received = Wire.read(input)
             require(received.type == Wire.Type.HELLO)
             if (!onHello(received)) return@withContext
+            stage = ConnectionStage.PACKET
             coroutineScope {
                 val counts = PreviewFrameCounts(SystemClock::elapsedRealtime)
                 val reporter = launch {

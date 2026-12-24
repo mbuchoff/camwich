@@ -20,6 +20,7 @@ text_secret = re.compile(
     rb"(?:['\"]" + literal + rb"['\"]|" + literal + rb"(?=[ \t]*(?:$|[,}\]])))"
 )
 json_decoder = json.JSONDecoder()
+quoted_pair_credential = re.compile(r"""(?<![\w])(['"])pass\1\s*:\s*(['"])[A-Za-z0-9]{16}\2""")
 
 def contains_pair_record(payload):
     if b"Camwich" not in payload or b"ssid" not in payload:
@@ -66,7 +67,17 @@ def has_secret(payload):
 
 
 def contains_private_value(payload):
-    return pat.search(payload) or any(value in payload for value in values) or contains_pair_record(payload)
+    return (pat.search(payload) or any(value in payload for value in values)
+            or contains_pair_record(payload) or contains_quoted_pair_credential(payload))
+
+
+def contains_quoted_pair_credential(payload):
+    if b"pass" not in payload:
+        return False
+    text = html.unescape(payload.decode(errors="replace"))
+    text = re.sub(r"""\\+(?=['"])""", "", text)
+    text = re.sub(r"\\+u0022", '"', text)
+    return quoted_pair_credential.search(text) is not None
 
 if len(sys.argv) > 1 and sys.argv[1] == "--text":
     if any(has_secret(Path(path).read_bytes()) for path in sys.argv[2:]):

@@ -93,6 +93,24 @@ class HistoryGuard(unittest.TestCase):
             self.assertNotEqual(0, result.returncode)
             self.assertNotIn(value, result.stderr)
 
+    def test_a_quoted_pairing_passphrase_blocks_a_push_and_fails_pr_draft_validation(self):
+        self.env.pop("CAMWICH_PRIVATE_VALUES_FILE")
+        value = "b" * 16
+        fragment = json.dumps("pass") + ": " + json.dumps(value)
+        self.add_then_remove("fixture.txt", html.escape(fragment))
+        body = self.root / "pr-draft"
+        body.write_text(json.dumps(fragment))
+        history = self.push()
+        draft = self.guard("--text", body)
+        self.git("checkout", "--orphan", "fragment-fixture")
+        self.git("commit", "--allow-empty", "-qm", fragment)
+        message = self.push()
+        for result in (history, draft, message):
+            self.assertNotEqual(0, result.returncode)
+            self.assertNotIn(value, result.stderr)
+        body.write_text('"pass": true')
+        self.assertEqual(0, self.guard("--text", body).returncode)
+
     def test_guard_rejects_unrecognized_signing_property_syntax(self):
         signing = self.root / "local-signing"
         signing.mkdir()

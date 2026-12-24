@@ -17,9 +17,8 @@ import kotlin.test.assertNull
 class SwapCommandsTest {
     @Test
     fun `disconnect reports lost connection for pending REC and unconfirmed STOP`() = runBlocking {
-        val failures = mutableListOf<String>()
         val link = ControlChannel { true }
-        val commands = SessionCommands({ null }, { error("Unexpected Swap") }, { _, _ -> error("Unexpected incoming command") }, failures::add)
+        val commands = SessionCommands({ null }, { error("Unexpected Swap") }, { _, _ -> error("Unexpected incoming command") })
         commands.open(link)
         val stop = async(Dispatchers.Unconfined) { commands.send("stop") }
         val record = async(Dispatchers.Unconfined) { commands.send("rec") }
@@ -36,7 +35,7 @@ class SwapCommandsTest {
         val link = ControlChannel { packets.add(it) }
         val commands = SessionCommands({ null }, { error("Unexpected outgoing Swap") }, { _, _ ->
             CommandResult(afterReply = { link.sendControl(Wire.packet(Wire.Type.LIST, JSONObject())) })
-        }, { error(it) })
+        })
         commands.open(link)
         val swap = Wire.packet(Wire.Type.COMMAND, JSONObject().put("id", 42).put("do", "swap"))
 
@@ -56,7 +55,7 @@ class SwapCommandsTest {
         val commands = SessionCommands({ original }, {
             role = it.role.other()
             CommandResult()
-        }, { _, _ -> error("Unexpected incoming command") }, { error(it) })
+        }, { _, _ -> error("Unexpected incoming command") })
         commands.open(link)
         val sending = async(start = CoroutineStart.UNDISPATCHED) { commands.send("swap") }
         val id = outgoing.single().json().getLong("id")

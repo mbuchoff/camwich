@@ -11,6 +11,19 @@ from local_session_cases import CASES, fixture_clip, status
 from local_session_transport import Device, PACKAGE, wait
 
 
+def run_case(dev, output, case):
+    try:
+        CASES[case](dev)
+    finally:
+        try:
+            (output / f"{case}-events.log").write_text(dev.events() + "\n")
+        finally:
+            try:
+                dev.close_fixture()
+            finally:
+                dev.shell("am", "force-stop", PACKAGE)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--serial", required=True)
@@ -29,14 +42,7 @@ def main():
         dev.shell("pm", "grant", PACKAGE, f"android.permission.{permission}")
     dev.shell("wm", "dismiss-keyguard")
     for case in args.cases:
-        try:
-            CASES[case](dev)
-        finally:
-            (args.output / f"{case}-events.log").write_text(dev.events() + "\n")
-            try:
-                dev.close_fixture()
-            finally:
-                dev.shell("am", "force-stop", PACKAGE)
+        run_case(dev, args.output, case)
 
 
 if __name__ == "__main__":

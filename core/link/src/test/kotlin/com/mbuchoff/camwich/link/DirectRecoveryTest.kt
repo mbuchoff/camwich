@@ -1,28 +1,45 @@
 package com.mbuchoff.camwich.link
 
+import kotlinx.coroutines.runBlocking
 import org.junit.Test
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class DirectRecoveryTest {
     @Test
-    fun `the third consecutive join timeout without a group triggers a Wi-Fi Direct channel reset`() {
+    fun `checking a timed-out Wi-Fi Direct join again does not count it twice`() {
         val recovery = DirectRecovery { 0L }
 
-        assertFalse(recovery.joinTimedOut(groupAbsent = true))
-        assertFalse(recovery.joinTimedOut(groupAbsent = true))
-        assertTrue(recovery.joinTimedOut(groupAbsent = true))
-        assertFalse(recovery.joinTimedOut(groupAbsent = true))
+        assertFalse(recovery.observeJoin(DirectAttempt.GroupAbsentTimeout))
+        repeat(5) { assertFalse(recovery.observeJoin(DirectAttempt.JoinSettling)) }
+        assertFalse(recovery.observeJoin(DirectAttempt.GroupAbsentTimeout))
+        assertTrue(recovery.observeJoin(DirectAttempt.GroupAbsentTimeout))
+    }
+
+    @Test
+    fun `after three consecutive Wi-Fi Direct join timeouts Camwich waits for the last join to end before resetting the channel`() = runBlocking {
+        val recovery = DirectRecovery { 0L }
+
+        assertFalse(recovery.observeJoin(DirectAttempt.GroupAbsentTimeout))
+        assertFalse(recovery.observeJoin(DirectAttempt.GroupAbsentTimeout))
+        assertTrue(recovery.observeJoin(DirectAttempt.GroupAbsentTimeout))
+        repeat(3) {
+            assertFalse(recovery.recoverJoin { false })
+            assertTrue(recovery.joinResetDue)
+        }
+        assertTrue(recovery.recoverJoin { true })
+        assertFalse(recovery.joinResetDue)
+        assertFalse(recovery.observeJoin(DirectAttempt.GroupAbsentTimeout))
     }
 
     @Test
     fun `a join that sees a group breaks the run of absent group timeouts`() {
         val recovery = DirectRecovery { 0L }
 
-        repeat(2) { assertFalse(recovery.joinTimedOut(groupAbsent = true)) }
-        assertFalse(recovery.joinTimedOut(groupAbsent = false))
-        repeat(2) { assertFalse(recovery.joinTimedOut(groupAbsent = true)) }
-        assertTrue(recovery.joinTimedOut(groupAbsent = true))
+        repeat(2) { assertFalse(recovery.observeJoin(DirectAttempt.GroupAbsentTimeout)) }
+        assertFalse(recovery.observeJoin(DirectAttempt.Retry))
+        repeat(2) { assertFalse(recovery.observeJoin(DirectAttempt.GroupAbsentTimeout)) }
+        assertTrue(recovery.observeJoin(DirectAttempt.GroupAbsentTimeout))
     }
 
     @Test

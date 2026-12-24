@@ -3,6 +3,7 @@ package com.mbuchoff.camwich.camera
 import android.annotation.SuppressLint
 import android.database.StaleDataException
 import android.database.sqlite.SQLiteException
+import android.net.Uri
 import android.util.Size
 import androidx.camera.core.CameraInfo
 import androidx.camera.core.DynamicRange
@@ -22,10 +23,31 @@ internal object CameraOptions {
         }
     }
 
+    fun lensChoices(lenses: List<Lens>): List<Lens> {
+        if (!CameraFixtures.virtualTelephoto || lenses.any { it.id == "telephoto" }) return lenses
+        val back = lenses.firstOrNull { it.back } ?: return lenses
+        return lenses + back.copy(id = "telephoto", label = "Telephoto", zoom = 2f, physicalCamera = "fixture-unavailable")
+    }
+
     fun interruptRecording(): Boolean = CameraFixtures.interruptRecording.also { CameraFixtures.interruptRecording = false }
+    fun trackOpened(opened: () -> Unit) { CameraFixtures.opened = opened }
+    fun untrackOpened(opened: () -> Unit) {
+        if (CameraFixtures.opened === opened) CameraFixtures.opened = null
+    }
 
     suspend fun recordingStage(stage: String) = CameraFixtures.recordingStage(stage)
     fun freeBytes(library: ClipLibrary): Long = if (CameraFixtures.storageFull) 0 else library.freeBytes
+    fun markClipComplete(write: () -> Boolean): Boolean {
+        if (!CameraFixtures.failCompletionMarker) return write()
+        CameraFixtures.failCompletionMarker = false
+        return false
+    }
+
+    fun deletePendingClip(uri: Uri, delete: () -> Int): Int {
+        if (uri.toString() == CameraFixtures.failingRecoveryRow) throw IOException("Fixture pending row unavailable")
+        return delete()
+    }
+
     fun publishClip(update: () -> Int): Int {
         if (CameraFixtures.failClipPublication) {
             CameraFixtures.failClipPublication = false

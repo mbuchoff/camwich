@@ -15,6 +15,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -44,6 +45,9 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.colorResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.lifecycleScope
@@ -52,6 +56,7 @@ import com.mbuchoff.camwich.pairing.Role
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
+    private val presentation by viewModels<SessionViewModel>()
     private val permissionHistory by lazy { getSharedPreferences("permissions", MODE_PRIVATE) }
     private var permissionDialogOpen = false
     private var resumed = false
@@ -91,9 +96,9 @@ class MainActivity : ComponentActivity() {
             }
         }
         setContent {
-            val state by CamwichSession.state.collectAsState()
-            val media by CamwichSession.mediaState.collectAsState()
-            val fillPreview by CamwichSession.fillPreview.collectAsState()
+            val state by presentation.session.collectAsState()
+            val media by presentation.media.collectAsState()
+            val fillPreview by presentation.fill.collectAsState()
             val replayState = rememberSaveableStateHolder()
             val viewingSession = media.viewing?.sessionId
             var previousViewing by rememberSaveable { mutableStateOf<Long?>(null) }
@@ -101,8 +106,8 @@ class MainActivity : ComponentActivity() {
                 previousViewing?.takeIf { it != viewingSession }?.let(replayState::removeState)
                 previousViewing = viewingSession
             }
-            BackHandler(media.screen != RemoteScreen.LIVE) { CamwichSession.active?.leaveMedia() }
-            var forget by remember { mutableStateOf(false) }
+            BackHandler(media.screen != RemoteScreen.LIVE) { presentation.leaveMedia() }
+            var forgetTarget by remember { mutableStateOf<String?>(null) }
             var forgetError by remember { mutableStateOf<String?>(null) }
             val surface = colorResource(R.color.camwich_surface)
             val dark = isSystemInDarkTheme()
@@ -120,13 +125,13 @@ class MainActivity : ComponentActivity() {
                     SideEffect { recordScreen(route, state) }
                     if (route == SessionScreen.REPLAY) {
                         replayState.SaveableStateProvider(requireNotNull(viewingSession)) {
-                            ReplayScreen(state, media, screen)
+                            ReplayScreen(state, media, presentation, screen)
                         }
                     } else if (route == SessionScreen.CLIPS) {
-                        ClipsScreen(state, media, screen)
+                        ClipsScreen(state, media, presentation, screen)
                     } else if (route == SessionScreen.LIVE) {
                         key(state.previewEpoch) {
-                            LiveScreen(state, media, fillPreview, { CamwichSession.fillPreview.value = !fillPreview }, screen)
+                            LiveScreen(state, media, presentation.frames, presentation, fillPreview, presentation::toggleFill, screen)
                         }
                     } else Column(
                         modifier = Modifier.safeDrawingPadding().padding(24.dp),
@@ -140,14 +145,14 @@ class MainActivity : ComponentActivity() {
                                 state.needsCamera && state.linked -> "Camwich needs the camera and microphone"
                                 else -> state.headline
                             },
-                            modifier = if (state.canForget) Modifier.combinedClickable(
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }.then(if (state.canForget) Modifier.combinedClickable(
                                 onClick = {},
                                 onLongClick = {
                                     forgetError = null
-                                    forget = true
+                                    forgetTarget = presentation.forgetTarget()
                                 },
                                 onLongClickLabel = "Forget pairing"
-                            ) else Modifier,
+                            ) else Modifier),
                             style = MaterialTheme.typography.titleLarge,
                             textAlign = TextAlign.Center
                         )
@@ -157,26 +162,26 @@ class MainActivity : ComponentActivity() {
                         }
                         if (state.role == Role.CAMERA && state.recording) {
                             Text("● REC  ${recordingTime(state.recMs)}")
-                            Button(onClick = { CamwichSession.active?.action("stop") }) { Text("Stop and save") }
+                            Button(onClick = { presentation.action("stop") }) { Text("Stop and save") }
                         } else if (!needsSettings && state.waitingForTap) {
                             Text("Open Camwich on both phones and touch them together.", textAlign = TextAlign.Center)
                         }
-                        SessionWarnings(state)
+                        SessionWarnings(state, presentation::dismissStopWarning)
                     }
                 }
-                if (forget) {
+                val target = forgetTarget
+                if (target != null) {
                     AlertDialog(
-                        onDismissRequest = { forget = false },
+                        onDismissRequest = { forgetTarget = null },
                         title = { Text("Forget pairing?") },
                         text = { Text(forgetError ?: "Tap the phones together again to make a new pair.") },
                         confirmButton = {
                             TextButton(onClick = {
-                                val session = CamwichSession.active
-                                val error = if (session == null) "Could not forget pairing. Try again." else session.forgetPairing()
-                                if (error == null) forget = false else forgetError = error
+                                val error = presentation.forgetPairing(target)
+                                if (error == null) forgetTarget = null else forgetError = error
                             }) { Text("Forget pairing") }
                         },
-                        dismissButton = { TextButton(onClick = { forget = false }) { Text("Cancel") } }
+                        dismissButton = { TextButton(onClick = { forgetTarget = null }) { Text("Cancel") } }
                     )
                 }
             }

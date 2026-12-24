@@ -1,6 +1,5 @@
 package com.mbuchoff.camwich
 
-import android.os.StatFs
 import com.mbuchoff.camwich.protocol.ClipData
 import java.io.File
 import java.io.RandomAccessFile
@@ -10,7 +9,8 @@ internal class ClipCopies(
     private val directory: File,
     private val maxBytes: Long = MAX_BYTES,
     private val maxClips: Int = MAX_CLIPS,
-    private val availableBytes: () -> Long = { StatFs(directory.path).availableBytes }
+    private val rename: (File, File) -> Boolean = File::renameTo,
+    private val availableBytes: () -> Long = { ClipInput.availableBytes(directory) }
 ) {
     init {
         directory.mkdirs()
@@ -63,17 +63,17 @@ internal class ClipCopies(
         if (file.isFile) return Progress(file = file)
         require(partial.length() == chunk.offset) { "Copy offset changed" }
         if (!fits(chunk.total, chunk.offset)) {
-            partial.delete()
-            return Progress(error = "Not enough space on this phone")
+            return Progress(error = "Not enough space on this phone", retry = true)
         }
+        ClipInput.beforeAppend()
         RandomAccessFile(partial, "rw").use { output ->
             output.seek(chunk.offset)
             output.write(chunk.data)
         }
         val received = chunk.offset + chunk.data.size
         if (received != chunk.total) return Progress(percent = (received.toDouble() / chunk.total * 100).toInt())
-        check(partial.renameTo(file))
-        file.setLastModified(selectedAt)
+        check(partial.setLastModified(selectedAt))
+        check(rename(partial, file))
         if (!temporary) prune(activeViewer()?.let { paths(it, temporary = false).first })
         return Progress(file = file.takeIf(File::isFile), percent = 100)
     }
@@ -102,7 +102,7 @@ internal class ClipCopies(
         return directory.resolve("$name.mp4") to directory.resolve("$name.part")
     }
 
-    data class Progress(val file: File? = null, val percent: Int = 0, val error: String? = null)
+    data class Progress(val file: File? = null, val percent: Int = 0, val error: String? = null, val retry: Boolean = false)
 
     companion object {
         private const val MAX_BYTES = 2_000_000_000L

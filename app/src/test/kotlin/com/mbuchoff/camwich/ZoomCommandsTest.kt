@@ -20,7 +20,7 @@ class ZoomCommandsTest {
         val sent = Channel<Wire.Packet>(Channel.UNLIMITED)
         val link = ControlChannel { sent.trySend(it).isSuccess }
         val commands = SessionCommands({ null }, { error("Unexpected Swap") }, { _, _ -> error("Unexpected inbound command") },
-            failure = { error(it) }, nowMs = { now })
+            nowMs = { now })
         commands.open(link)
         suspend fun answer(packet: Wire.Packet) {
             commands.receive(link, Wire.packet(Wire.Type.ANSWER, JSONObject().put("id", packet.json().getLong("id")).put("ok", true)))
@@ -57,7 +57,7 @@ class ZoomCommandsTest {
             false
         }
         val commands = SessionCommands({ null }, { error("Unexpected Swap") }, { _, _ -> error("Unexpected inbound command") },
-            failure = {}, nowMs = { now })
+            nowMs = { now })
         commands.open(link)
         commands.send("zoom", zoom = 2f)
         now = 20
@@ -74,7 +74,7 @@ class ZoomCommandsTest {
         val sent = mutableListOf<Pair<Long, Wire.Packet>>()
         val link = ControlChannel { sent.add(now to it) }
         val commands = SessionCommands({ null }, { error("Unexpected Swap") }, { _, _ -> error("Unexpected inbound command") },
-            failure = { error(it) }, nowMs = { now })
+            nowMs = { now })
         commands.open(link)
 
         repeat(250) { index ->

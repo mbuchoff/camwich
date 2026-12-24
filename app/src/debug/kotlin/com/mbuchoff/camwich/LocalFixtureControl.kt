@@ -53,6 +53,21 @@ internal object LocalFixtureControl {
                 ClipInput.readPauseMs = intent.getIntExtra("pauseMs", 0).toLong().also { require(it in 0..250) }
                 "ok"
             }
+            "virtual-copy-space" -> {
+                ClipInput.copyBytes = intent.getIntExtra("bytes", -1).takeIf { it >= 0 }?.toLong()
+                "ok"
+            }
+            "virtual-copy-append-hold" -> {
+                check(ClipInput.appendGate == null)
+                ClipInput.appendGate = java.util.concurrent.CountDownLatch(1)
+                "ok"
+            }
+            "virtual-copy-append-held" -> ClipInput.appendHeld.toString()
+            "virtual-copy-append-release" -> {
+                ClipInput.appendGate?.countDown()
+                ClipInput.appendGate = null
+                "ok"
+            }
             "virtual-fail-clip-page" -> {
                 ClipInput.unavailablePage.set(intent.getStringExtra("before").orEmpty())
                 "ok"
@@ -61,13 +76,21 @@ internal object LocalFixtureControl {
                 CameraFixtures.failClipPublication = true
                 "ok"
             }
+            "virtual-fail-completion-marker" -> {
+                CameraFixtures.failCompletionMarker = true
+                "ok"
+            }
+            "virtual-fail-recovery-row" -> {
+                CameraFixtures.failingRecoveryRow = intent.getStringExtra("uri")
+                "ok"
+            }
             "virtual-fail-clip-query" -> {
                 CameraFixtures.clipQueryFailure = intent.getStringExtra("fault")
                     .also { require(it in setOf("sqlite", "stale")) }
                 "ok"
             }
             "virtual-storage-full" -> {
-                CameraFixtures.storageFull = true
+                CameraFixtures.storageFull = intent.getBooleanExtra("enabled", true)
                 "ok"
             }
             "virtual-session-stop" -> {
@@ -92,15 +115,21 @@ internal object LocalFixtureControl {
                 CameraFixtures.interruptRecording = true
                 "ok"
             }
+            "virtual-camera-reopened" -> checkNotNull(CameraFixtures.opened).invoke().let { "ok" }
+            "virtual-unavailable-telephoto" -> {
+                CameraFixtures.virtualTelephoto = intent.getBooleanExtra("enabled", true)
+                "ok"
+            }
             "virtual-pending-row" -> {
                 val path = if (intent.getBooleanExtra("outsideLibrary", false)) "Movies/CamwichFixture/" else "Movies/Camwich/"
                 val values = ContentValues().apply {
-                    put(MediaStore.Video.Media.DISPLAY_NAME, "camwich_fixture.mp4")
+                    put(MediaStore.Video.Media.DISPLAY_NAME, "camwich_fixture_${System.nanoTime()}.mp4")
                     put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
                     put(MediaStore.Video.Media.RELATIVE_PATH, path)
                     put(MediaStore.Video.Media.IS_PENDING, 1)
                 }
-                checkNotNull(context.contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)).toString()
+                val collection = MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                checkNotNull(context.contentResolver.insert(collection, values)).toString()
             }
             "virtual-remove-outside-fixture" -> {
                 val row = Uri.parse(requireNotNull(intent.getStringExtra("uri")))

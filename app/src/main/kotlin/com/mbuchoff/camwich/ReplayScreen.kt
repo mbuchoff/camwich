@@ -9,6 +9,9 @@ import android.os.SystemClock
 import android.view.TextureView
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -19,11 +22,13 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Button
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -34,25 +39,36 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackParameters
@@ -62,6 +78,7 @@ import androidx.media3.common.VideoSize
 import androidx.media3.exoplayer.ExoPlayer
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -71,12 +88,12 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
 
 @Composable
-internal fun ReplayScreen(session: SessionState, media: MediaState, modifier: Modifier) {
+internal fun ReplayScreen(session: SessionState, media: MediaState, actions: SessionUiActions, modifier: Modifier) {
     val viewing = media.viewing ?: return
     Column(modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        MediaHeader("Replay", session, media)
-        if (session.linked && viewing.retry) {
-            Button(onClick = { CamwichSession.active?.retryReplay() }) { Text("Retry full replay") }
+        MediaHeader("Replay", session, media, actions)
+        if ((session.linked || viewing.local) && viewing.retry) {
+            Button(onClick = actions::retryReplay) { Text("Retry full replay") }
         }
         key(viewing.ref) {
             if (viewing.full == null && viewing.instant == null) {
@@ -114,6 +131,8 @@ private fun ReplayPlayer(viewing: ViewingClip, modifier: Modifier) {
     var x by rememberSaveable { mutableFloatStateOf(0f) }
     var y by rememberSaveable { mutableFloatStateOf(0f) }
     var ratio by remember { mutableFloatStateOf(16f / 9f) }
+    var viewport by remember { mutableStateOf(IntSize.Zero) }
+    var viewOptions by rememberSaveable { mutableStateOf(false) }
     var instantSeek by remember { mutableLongStateOf(0L) }
     val player = remember(uri) { uri?.let { replayPlayer(context) } }
     var showingFull by remember(player) { mutableStateOf(instant == null) }
@@ -267,35 +286,81 @@ private fun ReplayPlayer(viewing: ViewingClip, modifier: Modifier) {
         }
     }
 
+    val picture = when {
+        !showingFull -> instantImage
+        !play -> fullStill?.image
+        else -> null
+    }
+    val aspect = picture?.let { it.width.toFloat() / it.height } ?: ratio
+    val gestureAspect by rememberUpdatedState(aspect)
+    val bounds = replayPanBounds(viewport, aspect, zoom)
+    val visiblePan = Offset(x, y).boundedBy(bounds)
+    LaunchedEffect(bounds, viewport) {
+        if (viewport != IntSize.Zero) {
+            x = visiblePan.x
+            y = visiblePan.y
+        }
+    }
+    fun resetView() {
+        zoom = 1f
+        x = 0f
+        y = 0f
+    }
+    fun panBy(dx: Float, dy: Float) {
+        val target = (visiblePan + Offset(dx, dy)).boundedBy(bounds)
+        x = target.x
+        y = target.y
+    }
+    if (viewOptions) {
+        AlertDialog(
+            onDismissRequest = { viewOptions = false },
+            title = { Text("Replay view") },
+            text = {
+                Column {
+                    Slider(zoom, { zoom = it }, valueRange = 1f..6f,
+                        modifier = Modifier.semantics { contentDescription = "Replay zoom" })
+                    if (bounds.x > 0) Row {
+                        TextButton(onClick = { panBy(-viewport.width / 4f, 0f) }) { Text("Pan left") }
+                        TextButton(onClick = { panBy(viewport.width / 4f, 0f) }) { Text("Pan right") }
+                    }
+                    if (bounds.y > 0) Row {
+                        TextButton(onClick = { panBy(0f, -viewport.height / 4f) }) { Text("Pan up") }
+                        TextButton(onClick = { panBy(0f, viewport.height / 4f) }) { Text("Pan down") }
+                    }
+                    TextButton(onClick = ::resetView) { Text("Reset view") }
+                }
+            },
+            confirmButton = { TextButton(onClick = { viewOptions = false }) { Text("Done") } }
+        )
+    }
+
     Column(modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Box(
             Modifier.fillMaxWidth().weight(1f).clipToBounds().background(Color.Black)
+                .onSizeChanged { viewport = it }
                 .pointerInput(viewing.ref) {
                     detectTransformGestures { center, pan, scale, _ ->
                         val next = (zoom * scale).coerceIn(1f, 6f)
                         val factor = next / zoom
-                        val boundsX = size.width * (next - 1) / 2
-                        val boundsY = size.height * (next - 1) / 2
-                        x = (x + pan.x + (center.x - size.width / 2f - x) * (1 - factor)).coerceIn(-boundsX, boundsX)
-                        y = (y + pan.y + (center.y - size.height / 2f - y) * (1 - factor)).coerceIn(-boundsY, boundsY)
+                        val position = Offset(
+                            x + pan.x + (center.x - size.width / 2f - x) * (1 - factor),
+                            y + pan.y + (center.y - size.height / 2f - y) * (1 - factor)
+                        ).boundedBy(replayPanBounds(size, gestureAspect, next))
+                        x = position.x
+                        y = position.y
                         zoom = next
                     }
                 }
                 .pointerInput(viewing.ref) {
-                    detectTapGestures(onDoubleTap = { zoom = 1f; x = 0f; y = 0f })
+                    detectTapGestures(onDoubleTap = { resetView() })
                 },
             contentAlignment = Alignment.Center
         ) {
-            val picture = when {
-                !showingFull -> instantImage
-                !play -> fullStill?.image
-                else -> null
-            }
             val transform = Modifier.graphicsLayer {
                 scaleX = zoom
                 scaleY = zoom
-                translationX = x
-                translationY = y
+                translationX = visiblePan.x
+                translationY = visiblePan.y
             }
             if (player != null) {
                 key(player) {
@@ -326,7 +391,9 @@ private fun ReplayPlayer(viewing: ViewingClip, modifier: Modifier) {
         val message = viewing.error ?: videoError ?: if (fullTimes?.isEmpty() == true) "Frame positions are unavailable" else null
         message?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
         if (maxTime > 0) {
-            Slider(value = timeUs.coerceAtMost(maxTime).toFloat() / maxTime, onValueChange = { seek((it * maxTime).toLong()) })
+            Slider(value = timeUs.coerceAtMost(maxTime).toFloat() / maxTime,
+                onValueChange = { seek((it * maxTime).toLong()) },
+                modifier = Modifier.semantics { contentDescription = "Replay timeline" })
         }
         Row(
             Modifier.fillMaxWidth(),
@@ -340,7 +407,8 @@ private fun ReplayPlayer(viewing: ViewingClip, modifier: Modifier) {
             }) { Text(if (play) "Pause" else "Play") }
             StepButton("Next frame", canStep) { count -> step(count) }
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
             for (rate in listOf(0.25f, 0.5f, 1f)) {
                 FilterChip(
                     selected = speed == rate, onClick = { speed = rate },
@@ -353,6 +421,7 @@ private fun ReplayPlayer(viewing: ViewingClip, modifier: Modifier) {
                 label = { Text(if (speaker) "Sound on" else "Sound off") }
             )
             Text(recordingTime(timeUs / 1_000))
+            TextButton(onClick = { viewOptions = true }) { Text("View options") }
         }
     }
 }
@@ -362,13 +431,32 @@ private data class ReplayStill(val index: Int, val image: ImageBitmap)
 @Composable
 private fun StepButton(label: String, enabled: Boolean, step: (Int) -> Unit) {
     val current by rememberUpdatedState(step)
+    val scope = rememberCoroutineScope()
+    var keyRepeat by remember { mutableStateOf<Job?>(null) }
+    fun stopKeyRepeat() {
+        keyRepeat?.cancel()
+        keyRepeat = null
+    }
+    LaunchedEffect(enabled) { if (!enabled) stopKeyRepeat() }
     Surface(
         color = MaterialTheme.colorScheme.secondaryContainer,
         shape = MaterialTheme.shapes.small,
         modifier = Modifier.semantics(mergeDescendants = true) {
             role = Role.Button
             if (enabled) onClick(label) { current(1); true } else disabled()
-        }.then(if (enabled) Modifier.pointerInput(Unit) {
+        }.then(if (enabled) Modifier.onFocusChanged {
+            if (!it.isFocused) stopKeyRepeat()
+        }.onKeyEvent { event ->
+            if (event.key != Key.Enter && event.key != Key.Spacebar && event.key != Key.DirectionCenter) false
+            else {
+                if (event.type == KeyEventType.KeyDown && keyRepeat == null) {
+                    keyRepeat = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                        repeatReplaySteps(SystemClock::uptimeMillis, { delay(it) }) { count -> current(count) }
+                    }
+                } else if (event.type == KeyEventType.KeyUp) stopKeyRepeat()
+                true
+            }
+        }.focusable().pointerInput(Unit) {
             coroutineScope {
                 detectTapGestures(onPress = {
                     val repeat = launch(start = CoroutineStart.UNDISPATCHED) {

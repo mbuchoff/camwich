@@ -4,6 +4,8 @@ import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.content.res.AssetFileDescriptor
+import android.database.StaleDataException
+import android.database.sqlite.SQLiteException
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Bundle
@@ -58,7 +60,11 @@ data class ClipSaveOrder(val insertedAt: Long, val row: Long) {
     }
 }
 
-class ClipLibrary(private val context: Context, private val phoneName: String) {
+class ClipLibrary(
+    private val context: Context,
+    private val phoneName: String,
+    private val log: (String) -> Unit = {}
+) {
     private val resolver = context.contentResolver
     private val collection = MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
     private val completedClips = context.getSharedPreferences("completed-clips", Context.MODE_PRIVATE)
@@ -66,27 +72,28 @@ class ClipLibrary(private val context: Context, private val phoneName: String) {
     val freeBytes: Long
         get() = StatFs(Environment.getExternalStorageDirectory().path).availableBytes
 
-    class RecordingTarget(val uri: Uri, val descriptor: ParcelFileDescriptor)
-    data class PublishedRecording(val clip: Clip?)
+    class RecordingTarget(val uri: Uri, val descriptor: ParcelFileDescriptor, internal val description: String?)
+    data class PublishedRecording(val uri: Uri, val clip: Clip?)
 
     fun begin(requestedAt: Long? = null): RecordingTarget = synchronized(activeRecordings) {
         recover()
         val time = requestedAt ?: System.currentTimeMillis()
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.ROOT).format(Date(time))
+        val description = requestedAt?.let { "$RECORDING_TIME_PREFIX$it" }
         val values = ContentValues().apply {
             put(MediaStore.Video.Media.DISPLAY_NAME, "camwich_$stamp.mp4")
             put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
             put(MediaStore.Video.Media.RELATIVE_PATH, PATH)
             put(MediaStore.Video.Media.DATE_TAKEN, time)
             // The video scanner derives DATE_TAKEN from the file and leaves DESCRIPTION intact.
-            requestedAt?.let { put(MediaStore.Video.Media.DESCRIPTION, "$RECORDING_TIME_PREFIX$it") }
+            description?.let { put(MediaStore.Video.Media.DESCRIPTION, it) }
             put(MediaStore.Video.Media.IS_PENDING, 1)
         }
         val uri = checkNotNull(resolver.insert(collection, values)) { "Could not create the recording" }
         try {
             val descriptor = checkNotNull(resolver.openFileDescriptor(uri, "rw"))
             activeRecordings.add(uri)
-            RecordingTarget(uri, descriptor)
+            RecordingTarget(uri, descriptor, description)
         } catch (error: Exception) {
             runCatching { resolver.delete(uri, null, null) }
             throw error
@@ -102,32 +109,44 @@ class ClipLibrary(private val context: Context, private val phoneName: String) {
             }
             // Persist finalization before touching the provider again. Recovery can then
             // publish this file after a process restart.
-            check(completedClips.edit().putBoolean(target.uri.toString(), true).commit()) {
-                "Could not mark the recording complete"
+            val marked = storageStep("completion marker") {
+                CameraOptions.markClipComplete { completedClips.edit().putBoolean(target.uri.toString(), true).commit() }
+            }
+            if (marked != true) {
+                log("recording completion marker unavailable")
+                storageStep("provider completion marker") {
+                    val description = target.description.orEmpty() + FINALIZED_MARKER
+                    val values = ContentValues().apply { put(MediaStore.Video.Media.DESCRIPTION, description) }
+                    if (resolver.update(target.uri, values, null, null) != 1) throw IOException("Marker update failed")
+                }
             }
             publish(target.uri)
-            val id = ContentUris.parseId(target.uri)
-            val dates = runCatching {
-                CameraOptions.queryClipItem {
-                    resolver.query(target.uri, DATE_COLUMNS, null, null, null)?.use {
-                        if (!it.moveToFirst()) return@use null
-                        val added = it.getLong(0) * 1_000
-                        added to recordingTime(it.getLong(1), it.getString(2), added)
-                    }
-                }
-            }.getOrNull() ?: return@synchronized PublishedRecording(null)
-            val (added, time) = dates
-            val bytes = runCatching { resolver.openAssetFileDescriptor(target.uri, "r")?.use { it.length } }.getOrNull() ?: 0
-            PublishedRecording(Clip(ClipSaveOrder(added, id).toString(), time, durationMs, bytes, phoneName))
+            PublishedRecording(target.uri, describePublished(target.uri, durationMs))
         } finally {
             activeRecordings.remove(target.uri)
         }
     }
 
+    internal fun describePublished(uri: Uri, durationMs: Long): Clip? {
+        val dates = runCatching {
+            CameraOptions.queryClipItem {
+                resolver.query(uri, DATE_COLUMNS, "$OWNED_PATH AND ${MediaStore.Video.Media.IS_PENDING} = 0",
+                    arrayOf(PATH, context.packageName), null)?.use {
+                    if (!it.moveToFirst()) return@use null
+                    val added = it.getLong(0) * 1_000
+                    added to recordingTime(it.getLong(1), it.getString(2), added)
+                }
+            }
+        }.getOrNull() ?: return null
+        val (added, time) = dates
+        val bytes = runCatching { resolver.openAssetFileDescriptor(uri, "r")?.use { it.length } }.getOrNull() ?: 0
+        return Clip(ClipSaveOrder(added, ContentUris.parseId(uri)).toString(), time, durationMs, bytes, phoneName)
+    }
+
     private fun publish(uri: Uri) {
         val values = ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }
-        check(CameraOptions.publishClip { resolver.update(uri, values, null, null) } == 1) {
-            "Could not publish the recording"
+        if (CameraOptions.publishClip { resolver.update(uri, values, null, null) } != 1) {
+            throw IOException("Could not publish the recording")
         }
         completedClips.edit().remove(uri.toString()).apply()
     }
@@ -138,25 +157,44 @@ class ClipLibrary(private val context: Context, private val phoneName: String) {
             putString("android:query-arg-sql-selection", "$OWNED_PATH AND ${MediaStore.Video.Media.IS_PENDING} = 1")
             putStringArray("android:query-arg-sql-selection-args", arrayOf(PATH, context.packageName))
         }
-        val pending = checkNotNull(resolver.query(collection, arrayOf(MediaStore.Video.Media._ID), query, null)).use { cursor ->
-            buildList {
-                while (cursor.moveToNext()) add(ContentUris.withAppendedId(collection, cursor.getLong(0)))
+        val columns = arrayOf(MediaStore.Video.Media._ID, MediaStore.Video.Media.DESCRIPTION)
+        val pending = storageStep<Map<Uri, Boolean>>("pending recordings query") {
+            val result = resolver.query(collection, columns, query, null) ?: throw IOException("Pending query unavailable")
+            result.use { cursor ->
+                buildMap {
+                    while (cursor.moveToNext()) {
+                        put(ContentUris.withAppendedId(collection, cursor.getLong(0)),
+                            cursor.getString(1)?.endsWith(FINALIZED_MARKER) == true)
+                    }
+                }
             }
-        }
-        val orphaned = completedClips.all.keys - pending.map(Uri::toString).toSet()
+        } ?: return@synchronized
+        val orphaned = completedClips.all.keys - pending.keys.map(Uri::toString).toSet()
         if (orphaned.isNotEmpty()) {
             val edit = completedClips.edit()
             orphaned.forEach(edit::remove)
             edit.apply()
         }
-        for (uri in pending) {
+        for ((uri, finalized) in pending) {
             if (uri in activeRecordings) continue
-            if (completedClips.contains(uri.toString())) {
-                publish(uri)
-            } else {
-                check(resolver.delete(uri, null, null) == 1) { "Could not remove an unfinished recording" }
+            storageStep("pending recording recovery") {
+                if (finalized || completedClips.contains(uri.toString())) {
+                    publish(uri)
+                } else if (CameraOptions.deletePendingClip(uri) { resolver.delete(uri, null, null) } != 1) {
+                    throw IOException("Could not remove an unfinished recording")
+                }
             }
         }
+    }
+
+    private fun <T> storageStep(operation: String, action: () -> T): T? = try {
+        action()
+    } catch (error: Exception) {
+        if (error !is IOException && error !is SecurityException && error !is SQLiteException &&
+            error !is StaleDataException && error !is IllegalArgumentException
+        ) throw error
+        log("$operation unavailable (${error.javaClass.simpleName})")
+        null
     }
 
     fun page(before: String?, limit: Int): List<Clip> {
@@ -229,6 +267,7 @@ class ClipLibrary(private val context: Context, private val phoneName: String) {
         private const val PATH = "Movies/Camwich/"
         private const val OWNED_PATH = "${MediaStore.Video.Media.RELATIVE_PATH} = ? AND ${MediaStore.Video.Media.OWNER_PACKAGE_NAME} = ?"
         private const val RECORDING_TIME_PREFIX = "camwich:rec-time:"
+        private const val FINALIZED_MARKER = "\ncamwich:finalized"
         private val DATE_COLUMNS = arrayOf(
             MediaStore.Video.Media.DATE_ADDED,
             MediaStore.Video.Media.DATE_MODIFIED,
@@ -237,7 +276,7 @@ class ClipLibrary(private val context: Context, private val phoneName: String) {
         private val activeRecordings = mutableSetOf<Uri>()
 
         fun recordingTime(modifiedSeconds: Long, description: String?, added: Long): Long =
-            description?.takeIf { it.startsWith(RECORDING_TIME_PREFIX) }
+            description?.removeSuffix(FINALIZED_MARKER)?.takeIf { it.startsWith(RECORDING_TIME_PREFIX) }
                 ?.removePrefix(RECORDING_TIME_PREFIX)?.toLongOrNull()?.takeIf { it >= 0 }
                 ?: modifiedSeconds.takeIf { it > 0 }?.times(1_000)
                 ?: added

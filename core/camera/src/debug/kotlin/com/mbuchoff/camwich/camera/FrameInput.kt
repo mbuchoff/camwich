@@ -12,13 +12,17 @@ object CameraFixtures {
     @Volatile var pattern = false
     internal var orientationConsumer: ((Int) -> Unit)? = null
     internal var orientation: Int? = null
+    var opened: (() -> Unit)? = null
     internal var qualityCap: Pair<String, Quality>? = null
     internal var rejectedLens: String? = null
     internal var rejectedHeight: Int? = null
     @Volatile var storageFull = false
     @Volatile var failClipPublication = false
+    @Volatile var failCompletionMarker = false
+    @Volatile var failingRecoveryRow: String? = null
     @Volatile var failCameraConstruction = false
     @Volatile var interruptRecording = false
+    @Volatile var virtualTelephoto = false
     @Volatile var clipQueryFailure: String? = null
     private class Gate(val stage: String) {
         val reached = CompletableDeferred<Unit>()
