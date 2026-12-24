@@ -1,46 +1,46 @@
 package com.mbuchoff.camwich.link
 
+import com.mbuchoff.camwich.pairing.Tap
 import kotlinx.coroutines.delay
 
 internal data class DirectGroupReply<T>(val value: T?)
 internal data class DirectGroupName(val network: String, val host: Boolean)
 
-internal class DirectDeparture(private val exhausted: () -> Unit = {}) {
-    private var leaving: DirectGroupName? = null
-    private var tries = 0
+internal class DirectDeparture<T>(
+    private val name: (T) -> DirectGroupName?,
+    private val exhausted: () -> Unit = {}
+) {
+    suspend fun clearLeftovers(
+        keep: DirectGroupName?,
+        observe: suspend () -> DirectGroupReply<T>?,
+        remove: suspend () -> Unit
+    ): DirectGroupReply<T>? = leave(observe, remove) { it != keep && Tap.isCamwichNetworkName(it.network) }
 
-    suspend fun advance(observe: suspend () -> DirectGroupReply<DirectGroupName>?, remove: suspend () -> Unit): Boolean {
-        val target = leaving ?: return true
-        val reply = observe()
-        if (reply != null && reply.value != target) {
-            leaving = null
-            return true
-        }
-        if (tries == 3) {
-            leaving = null
-            exhausted()
-            return true
-        }
-        tries++
-        if (reply != null) remove()
-        return false
-    }
-
-    suspend fun leave(
-        group: DirectGroupName?,
-        preserve: DirectGroupName?,
-        drain: Boolean,
-        observe: suspend () -> DirectGroupReply<DirectGroupName>?,
+    suspend fun recycle(
+        group: DirectGroupName,
+        observe: suspend () -> DirectGroupReply<T>?,
         remove: suspend () -> Unit
     ) {
-        if (leaving == preserve) leaving = null
-        if (group != null && group != preserve && group != leaving) {
-            leaving = group
-            tries = 0
-        }
-        do {
-            if (advance(observe, remove) || !drain) return
+        leave(observe, remove) { it == group }
+    }
+
+    private suspend fun leave(
+        observe: suspend () -> DirectGroupReply<T>?,
+        remove: suspend () -> Unit,
+        matches: (DirectGroupName) -> Boolean
+    ): DirectGroupReply<T>? {
+        repeat(3) {
+            val reply = observe()
+            if (reply != null) {
+                val group = reply.value ?: return reply
+                if (name(group)?.let(matches) != true) return reply
+                remove()
+            }
             delay(150)
-        } while (true)
+        }
+        val reply = observe()
+        if (reply != null && reply.value?.let(name)?.let(matches) != true) return reply
+        exhausted()
+        return null
     }
 }

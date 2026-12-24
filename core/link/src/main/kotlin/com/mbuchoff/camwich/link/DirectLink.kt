@@ -53,12 +53,8 @@ class DirectLink(
         if (sameNetwork && running && (!tapped || !reconnect.canRestart(directNow()))) {
             return@withLock false
         }
-        if (previous == null && pair == null) return@withLock false
         stopAttempt()
-        if (!sameNetwork) {
-            network.leave(previous, preserve = pair)
-            recovery = DirectRecovery(::directNow)
-        }
+        if (!sameNetwork) recovery = DirectRecovery(::directNow)
         current = pair
         if (pair != null) {
             val fingerprint = pair.diagnosticFingerprint(identity.phone)
@@ -92,7 +88,7 @@ class DirectLink(
                         if (!pair.host && unreachableAttempts >= 2) {
                             // Android can report the last group after the host has restarted.
                             event("Direct host socket repeatedly unreachable")
-                            network.leave(pair)
+                            network.recycleUnreachableGroup(pair)
                             unreachableAttempts = 0
                         }
                     } else {
@@ -105,15 +101,17 @@ class DirectLink(
                     delay(350)
                 }
             }
+        } else {
+            job = scope.launch { network.clearLeftovers() }
         }
-        true
+        pair != null || previous != null
     }
 
     suspend fun close() {
         try {
             change.withLock {
                 stopAttempt()
-                network.leave(current, drain = true)
+                network.clearLeftovers()
                 current = null
             }
         } finally {

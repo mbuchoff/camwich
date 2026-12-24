@@ -192,12 +192,8 @@ class CamwichSession : LifecycleService() {
         log.write("session started")
         log.write("session clock wallMs=${System.currentTimeMillis()}")
         logPreviousProcessExit()
-        if (pair != null) {
-            holdWakeLock()
-            direct?.usePair(pair)
-        } else {
-            showUnpairedWifiState()
-        }
+        if (pair != null) holdWakeLock() else showUnpairedWifiState()
+        direct?.usePair(pair)
     }
 
     private fun logPreviousProcessExit() {

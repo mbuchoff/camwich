@@ -82,7 +82,8 @@ private class LocalDirectNetwork(private val event: (String) -> Unit) : DirectPl
     override suspend fun hostGroup(pair: Pairing, address: InetAddress) = DirectHostGroup.OCCUPIED
     override suspend fun resetJoinChannel(pair: Pairing) = true
     override suspend fun recycleEmptyHostGroup(pair: Pairing, onAttempt: () -> Unit) = false
-    override suspend fun leave(pair: Pairing?, preserve: Pairing?, drain: Boolean) = Unit
+    override suspend fun clearLeftovers() = Unit
+    override suspend fun recycleUnreachableGroup(pair: Pairing) = Unit
     override fun close() = Unit
 }
 
@@ -91,7 +92,7 @@ private class DebugDirectNetwork(private val platform: DirectPlatform, private v
         if (pair.host || LocalDirectFixture.absentJoinAttempts.getAndUpdate { (it - 1).coerceAtLeast(0) } == 0) {
             return platform.establish(pair)
         }
-        platform.leave(pair)
+        platform.recycleUnreachableGroup(pair)
         event("Direct join simulated absent group")
         awaitDirectGroupAddress { DirectGroupProgress(null, matchingJoiner = false) }
         event("Direct join timed out")

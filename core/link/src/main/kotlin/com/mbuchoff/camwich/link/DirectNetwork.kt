@@ -34,7 +34,8 @@ internal interface DirectPlatform {
     suspend fun hostGroup(pair: Pairing, address: InetAddress): DirectHostGroup
     suspend fun recycleEmptyHostGroup(pair: Pairing, onAttempt: () -> Unit): Boolean
     suspend fun cancelJoin()
-    suspend fun leave(pair: Pairing?, preserve: Pairing? = null, drain: Boolean = false)
+    suspend fun clearLeftovers()
+    suspend fun recycleUnreachableGroup(pair: Pairing)
 }
 
 @SuppressLint("MissingPermission")
@@ -45,7 +46,9 @@ internal class DirectNetwork(private val context: Context, private val event: (S
     private var channelGeneration = 0
     private var lastState: String? = null
     private val join = DirectJoinCallbacks()
-    private val departure = DirectDeparture { event("Direct group departure retries exhausted") }
+    private val departure = DirectDeparture({ group: WifiP2pGroup -> group.groupName() }) {
+        event("Direct group departure retries exhausted")
+    }
 
     init {
         openChannel()
@@ -75,9 +78,9 @@ internal class DirectNetwork(private val context: Context, private val event: (S
     }
 
     override suspend fun establish(pair: Pairing): DirectAttempt {
-        if (!finishDeparture()) return DirectAttempt.Retry
+        val available = departure.clearLeftovers(pair.groupName(), ::group, ::removeGroup) ?: return DirectAttempt.Retry
         val operation = if (pair.host) "Direct host" else "Direct join"
-        val initial = observe(pair, operation)
+        val initial = observe(pair, operation, available)
         initial.address?.let {
             if (!pair.host) join.resolved()
             return DirectAttempt.Ready(it)
@@ -91,7 +94,7 @@ internal class DirectNetwork(private val context: Context, private val event: (S
             return DirectAttempt.Retry
         }
         if (initial.group != Group.ABSENT) return DirectAttempt.Retry
-        if (!pair.host && join.outstanding) {
+        if (join.outstanding) {
             reconcileAbsentJoin()
             return DirectAttempt.JoinSettling
         }
@@ -193,8 +196,9 @@ internal class DirectNetwork(private val context: Context, private val event: (S
         return removed
     }
 
-    private suspend fun observe(pair: Pairing, operation: String): Observation {
-        val result = group()
+    private suspend fun observe(pair: Pairing, operation: String): Observation = observe(pair, operation, group())
+
+    private suspend fun observe(pair: Pairing, operation: String, result: DirectGroupReply<WifiP2pGroup>?): Observation {
         val network = result?.value
         val group = when {
             result == null -> Group.UNAVAILABLE
@@ -245,23 +249,26 @@ internal class DirectNetwork(private val context: Context, private val event: (S
         ) event("Direct join cancellation acknowledged")
     }
 
-    override suspend fun leave(pair: Pairing?, preserve: Pairing?, drain: Boolean) {
-        departure.leave(pair?.groupName(), preserve?.groupName(), drain, ::departureGroup, ::removeGroup)
+    override suspend fun clearLeftovers() {
+        if (wifiEnabled) departure.clearLeftovers(null, ::departureGroup, ::removeGroup)
     }
 
-    private suspend fun finishDeparture(): Boolean = departure.advance(::departureGroup, ::removeGroup)
+    override suspend fun recycleUnreachableGroup(pair: Pairing) {
+        departure.recycle(pair.groupName(), ::group, ::removeGroup)
+    }
 
     private fun Pairing.groupName() = DirectGroupName(network, host)
 
-    private suspend fun departureGroup(): DirectGroupReply<DirectGroupName>? {
+    private fun WifiP2pGroup.groupName() = networkName?.let { DirectGroupName(it, isGroupOwner) }
+
+    private suspend fun departureGroup(): DirectGroupReply<WifiP2pGroup>? {
         val reply = group() ?: return null
-        val current = reply.value
         // An absent group is provisional while Android may still be joining it.
-        if (current == null && join.outstanding) {
+        if (reply.value == null && join.outstanding) {
             reconcileAbsentJoin()
-            return null
+            if (join.outstanding) return null
         }
-        return DirectGroupReply(current?.let { DirectGroupName(it.networkName, it.isGroupOwner) })
+        return reply
     }
 
     private suspend fun removeGroup() {

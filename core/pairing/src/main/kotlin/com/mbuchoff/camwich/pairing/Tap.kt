@@ -93,6 +93,8 @@ object Tap {
     val SELECT get() = select.copyOf()
     val CONDITIONS_NOT_SATISFIED get() = denied.copyOf()
 
+    fun isCamwichNetworkName(name: String): Boolean = networkName.matches(name)
+
     fun isSelect(command: ByteArray) = command.contentEquals(select) || command.contentEquals(selectWithoutLe)
 
     class Reply(val response: ByteArray, val pair: Pairing? = null, val samePair: Boolean = false, val refusedDuringRecording: Boolean = false)
@@ -175,7 +177,7 @@ object Tap {
 
     internal fun credentials(json: JSONObject) = Triple(
         json.getString("pair").also { require(identifier.matches(it)) },
-        json.getString("ssid").also { require(networkName.matches(it)) },
+        json.getString("ssid").also { require(isCamwichNetworkName(it)) },
         json.getString("pass").also { require(passwordText.matches(it)) }
     )
 

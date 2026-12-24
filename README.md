@@ -35,7 +35,9 @@ Step forward or backward one frame or hold a frame control to repeat. Pinch and 
 
 When the Pixel 7's screen turns off while filming, the recording may skip about a tenth of a second of video once. Letting the camera phone's screen turn off before pressing **REC** on the remote should avoid the skip.
 
-Leaving a Camwich pair can also disconnect this phone from a Wi-Fi Direct group created by another app if the group name and this phone's host or joiner role match the saved pair.
+Camwich clears old Wi-Fi Direct groups named `DIRECT-xx-Camwich` on this phone. If another app uses that naming pattern, Camwich can leave its group too.
+
+A new pair can rarely draw the Wi-Fi Direct name of a previous pair whose group is still active. If the new phones cannot connect after pairing, stop Camwich and reopen it to clear the old group.
 
 ## Pairing and connection
 
