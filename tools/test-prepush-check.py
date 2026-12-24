@@ -78,6 +78,31 @@ class HistoryGuard(unittest.TestCase):
             self.assertNotEqual(0, result.returncode)
             self.assertNotIn(record, result.stderr)
 
+    def test_labelled_fixture_is_blocked_in_history_commit_messages_and_drafts(self):
+        value = "inert_public_guard_sample"
+        line = "pass" + "phrase: " + value
+        self.add_then_remove("fixture.txt", line)
+        body = self.root / "pr-draft"
+        body.write_text(line)
+        history = self.push()
+        draft = self.guard("--text", body)
+        self.git("checkout", "--orphan", "message-fixture")
+        self.git("commit", "--allow-empty", "-qm", line)
+        message = self.push()
+        for result in (history, draft, message):
+            self.assertNotEqual(0, result.returncode)
+            self.assertNotIn(value, result.stderr)
+
+    def test_guard_rejects_unrecognized_signing_property_syntax(self):
+        signing = self.root / "local-signing"
+        signing.mkdir()
+        self.env["CAMWICH_SIGNING_DIR"] = str(signing)
+        props = signing / "keystore.properties"
+        props.write_text("keyPassword" + ": " + PRIVATE_FIXTURE + "\n")
+        result = self.push()
+        self.assertNotEqual(0, result.returncode)
+        self.assertNotIn(PRIVATE_FIXTURE, result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

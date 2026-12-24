@@ -8,3 +8,4 @@ local.properties
 *.keystore
 *backup*.xml
 .signing/
+__pycache__/

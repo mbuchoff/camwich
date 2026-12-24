@@ -12,6 +12,7 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.ForwardingAudioSink
+import kotlinx.coroutines.CompletableDeferred
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicLong
 import org.json.JSONObject
@@ -22,6 +23,12 @@ internal object ReplayFixture {
     val audiblePcm = AtomicLong()
     val volumeChanges = AtomicLong()
     @Volatile var volume = 0f
+    var indexHold: CompletableDeferred<Unit>? = null
+
+    fun holdIndex(hold: Boolean) {
+        indexHold?.complete(Unit)
+        indexHold = if (hold) CompletableDeferred() else null
+    }
 
     fun reset() {
         mutedPcm.set(0)
@@ -31,6 +38,10 @@ internal object ReplayFixture {
 
     fun status() = JSONObject().put("mutedPcm", mutedPcm.get()).put("audiblePcm", audiblePcm.get())
         .put("volumeChanges", volumeChanges.get()).put("volume", volume.toDouble())
+}
+
+internal suspend fun awaitReplayIndex() {
+    ReplayFixture.indexHold?.await()
 }
 
 internal fun replayReceipt(source: String, clip: String, event: (String) -> Unit) {

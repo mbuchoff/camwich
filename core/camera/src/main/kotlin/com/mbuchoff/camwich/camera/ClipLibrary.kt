@@ -24,6 +24,8 @@ import java.util.Date
 import java.util.Locale
 
 data class Clip(val id: String, val time: Long, val durationMs: Long, val bytes: Long, val phone: String) {
+    val saveOrder = ClipSaveOrder.parse(id) ?: ClipSaveOrder(time, 0)
+
     fun json() = JSONObject().put("id", id)
         .put("time", Instant.ofEpochMilli(time).atZone(ZoneId.systemDefault()).format(DateTimeFormatter.ISO_OFFSET_DATE_TIME))
         .put("durMs", durationMs).put("bytes", bytes).put("phone", phone)
@@ -41,14 +43,31 @@ data class Clip(val id: String, val time: Long, val durationMs: Long, val bytes:
     }
 }
 
+// MediaStore insertion time and its row break ties independently of the displayed REC time.
+// The same key is available for pagination even if the boundary row has been deleted.
+data class ClipSaveOrder(val insertedAt: Long, val row: Long) {
+    override fun toString() = "$insertedAt-$row"
+
+    companion object {
+        fun parse(id: String): ClipSaveOrder? {
+            val time = id.substringBefore('-').toLongOrNull() ?: return null
+            val row = id.substringAfter('-', "").toLongOrNull() ?: return null
+            val key = ClipSaveOrder(time, row)
+            return key.takeIf { time >= 0 && row >= 0 && it.toString() == id }
+        }
+    }
+}
+
 class ClipLibrary(private val context: Context, private val phoneName: String) {
     private val resolver = context.contentResolver
     private val collection = MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+    private val completedClips = context.getSharedPreferences("completed-clips", Context.MODE_PRIVATE)
 
     val freeBytes: Long
         get() = StatFs(Environment.getExternalStorageDirectory().path).availableBytes
 
     class RecordingTarget(val uri: Uri, val descriptor: ParcelFileDescriptor)
+    data class PublishedRecording(val clip: Clip?)
 
     fun begin(requestedAt: Long? = null): RecordingTarget = synchronized(activeRecordings) {
         recover()
@@ -74,27 +93,43 @@ class ClipLibrary(private val context: Context, private val phoneName: String) {
         }
     }
 
-    fun finish(target: RecordingTarget, save: Boolean, durationMs: Long): Clip? = synchronized(activeRecordings) {
+    fun finish(target: RecordingTarget, save: Boolean, durationMs: Long): PublishedRecording? = synchronized(activeRecordings) {
         try {
             target.descriptor.close()
             if (!save) {
                 resolver.delete(target.uri, null, null)
                 return@synchronized null
             }
-            val id = ContentUris.parseId(target.uri)
-            val dates = resolver.query(target.uri, DATE_COLUMNS, null, null, null)?.use {
-                if (!it.moveToFirst()) return@use null
-                val added = it.getLong(0) * 1_000
-                added to recordingTime(it.getLong(1), it.getString(2), added)
+            // Persist finalization before touching the provider again. Recovery can then
+            // publish this file after a process restart.
+            check(completedClips.edit().putBoolean(target.uri.toString(), true).commit()) {
+                "Could not mark the recording complete"
             }
-            val (added, time) = checkNotNull(dates)
-            val values = ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }
-            check(resolver.update(target.uri, values, null, null) == 1) { "Could not publish the recording" }
+            publish(target.uri)
+            val id = ContentUris.parseId(target.uri)
+            val dates = runCatching {
+                CameraOptions.queryClipItem {
+                    resolver.query(target.uri, DATE_COLUMNS, null, null, null)?.use {
+                        if (!it.moveToFirst()) return@use null
+                        val added = it.getLong(0) * 1_000
+                        added to recordingTime(it.getLong(1), it.getString(2), added)
+                    }
+                }
+            }.getOrNull() ?: return@synchronized PublishedRecording(null)
+            val (added, time) = dates
             val bytes = runCatching { resolver.openAssetFileDescriptor(target.uri, "r")?.use { it.length } }.getOrNull() ?: 0
-            Clip(clipId(added, id), time, durationMs, bytes, phoneName)
+            PublishedRecording(Clip(ClipSaveOrder(added, id).toString(), time, durationMs, bytes, phoneName))
         } finally {
             activeRecordings.remove(target.uri)
         }
+    }
+
+    private fun publish(uri: Uri) {
+        val values = ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }
+        check(CameraOptions.publishClip { resolver.update(uri, values, null, null) } == 1) {
+            "Could not publish the recording"
+        }
+        completedClips.edit().remove(uri.toString()).apply()
     }
 
     fun recover(): Unit = synchronized(activeRecordings) {
@@ -103,20 +138,30 @@ class ClipLibrary(private val context: Context, private val phoneName: String) {
             putString("android:query-arg-sql-selection", "$OWNED_PATH AND ${MediaStore.Video.Media.IS_PENDING} = 1")
             putStringArray("android:query-arg-sql-selection-args", arrayOf(PATH, context.packageName))
         }
-        val unfinished = checkNotNull(resolver.query(collection, arrayOf(MediaStore.Video.Media._ID), query, null)).use { cursor ->
+        val pending = checkNotNull(resolver.query(collection, arrayOf(MediaStore.Video.Media._ID), query, null)).use { cursor ->
             buildList {
                 while (cursor.moveToNext()) add(ContentUris.withAppendedId(collection, cursor.getLong(0)))
             }
         }
-        for (uri in unfinished) {
+        val orphaned = completedClips.all.keys - pending.map(Uri::toString).toSet()
+        if (orphaned.isNotEmpty()) {
+            val edit = completedClips.edit()
+            orphaned.forEach(edit::remove)
+            edit.apply()
+        }
+        for (uri in pending) {
             if (uri in activeRecordings) continue
-            check(resolver.delete(uri, null, null) == 1) { "Could not remove an unfinished recording" }
+            if (completedClips.contains(uri.toString())) {
+                publish(uri)
+            } else {
+                check(resolver.delete(uri, null, null) == 1) { "Could not remove an unfinished recording" }
+            }
         }
     }
 
     fun page(before: String?, limit: Int): List<Clip> {
         require(limit in 1..201)
-        val position = before?.let(::parseId)
+        val position = before?.let(ClipSaveOrder::parse)
         require(before == null || position != null)
         // Keep the cursor independent of the displayed recording time, even after its row is deleted.
         val time = MediaStore.Video.Media.DATE_ADDED
@@ -127,7 +172,10 @@ class ClipLibrary(private val context: Context, private val phoneName: String) {
             if (position != null) append(" AND ($time < ? OR ($time = ? AND $id < ?))")
         }
         val arguments = mutableListOf(PATH, context.packageName)
-        if (position != null) arguments.addAll(listOf((position.first / 1_000).toString(), (position.first / 1_000).toString(), position.second.toString()))
+        if (position != null) {
+            val added = (position.insertedAt / 1_000).toString()
+            arguments.addAll(listOf(added, added, position.row.toString()))
+        }
         val columns = DATE_COLUMNS + arrayOf(id, MediaStore.Video.Media.DURATION, MediaStore.Video.Media.SIZE)
         val query = Bundle().apply {
             putString("android:query-arg-sql-selection", where)
@@ -140,24 +188,29 @@ class ClipLibrary(private val context: Context, private val phoneName: String) {
                 while (size < limit && cursor.moveToNext()) {
                     val added = cursor.getLong(0) * 1_000
                     val time = recordingTime(cursor.getLong(1), cursor.getString(2), added)
-                    add(Clip(clipId(added, cursor.getLong(3)), time, cursor.getLong(4), cursor.getLong(5), phoneName))
+                    val clipId = ClipSaveOrder(added, cursor.getLong(3)).toString()
+                    add(Clip(clipId, time, cursor.getLong(4), cursor.getLong(5), phoneName))
                 }
             }
         } ?: throw IOException("Clip catalog unavailable")
     }
 
     fun uri(id: String): Uri? {
-        val (time, row) = parseId(id) ?: return null
-        if (clipId(time, row) != id) return null
+        val (time, row) = ClipSaveOrder.parse(id) ?: return null
         val uri = ContentUris.withAppendedId(collection, row)
-        return resolver.query(
-            uri, arrayOf(MediaStore.Video.Media.DATE_ADDED),
-            "$OWNED_PATH AND ${MediaStore.Video.Media.IS_PENDING} = 0",
-            arrayOf(PATH, context.packageName), null
-        )?.use { if (it.moveToFirst() && it.getLong(0) * 1_000 == time) uri else null }
+        return CameraOptions.queryClipItem {
+            val cursor = resolver.query(
+                uri, arrayOf(MediaStore.Video.Media.DATE_ADDED),
+                "$OWNED_PATH AND ${MediaStore.Video.Media.IS_PENDING} = 0",
+                arrayOf(PATH, context.packageName), null
+            ) ?: throw IOException("Clip lookup unavailable")
+            cursor.use { if (it.moveToFirst() && it.getLong(0) * 1_000 == time) uri else null }
+        }
     }
 
-    fun open(id: String): AssetFileDescriptor? = uri(id)?.let { resolver.openAssetFileDescriptor(it, "r") }
+    fun open(id: String): AssetFileDescriptor? = uri(id)?.let {
+        resolver.openAssetFileDescriptor(it, "r") ?: throw IOException("Clip file unavailable")
+    }
 
     fun thumbnail(id: String): ByteArray? {
         val uri = uri(id) ?: return null
@@ -189,12 +242,5 @@ class ClipLibrary(private val context: Context, private val phoneName: String) {
                 ?: modifiedSeconds.takeIf { it > 0 }?.times(1_000)
                 ?: added
 
-        fun clipId(time: Long, row: Long) = "$time-$row"
-
-        fun parseId(id: String): Pair<Long, Long>? {
-            val time = id.substringBefore('-').toLongOrNull() ?: return null
-            val row = id.substringAfter('-', "").toLongOrNull() ?: return null
-            return if (time >= 0 && row >= 0) time to row else null
-        }
     }
 }

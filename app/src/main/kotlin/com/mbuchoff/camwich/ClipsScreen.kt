@@ -41,9 +41,7 @@ internal fun ClipsScreen(session: SessionState, media: MediaState, modifier: Mod
         LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             itemsIndexed(media.clips, key = { _, item -> "${item.ref.phoneId}:${item.ref.id}" }) { index, item ->
                 LaunchedEffect(item.ref, session.linked) { CamwichSession.active?.thumbnail(item.ref) }
-                val accessible by produceState(false, item.ref, session.linked) {
-                    value = session.linked || CamwichSession.active?.availableOffline(item.ref) == true
-                }
+                val accessible = clipAccessible(item.ref, session.linked)
                 if (index + 5 >= media.clips.size && media.more && !media.pageUnavailable) {
                     LaunchedEffect(media.clips.size) { CamwichSession.active?.nextClips() }
                 }
@@ -80,13 +78,26 @@ internal fun MediaHeader(title: String, session: SessionState, media: MediaState
     ) {
         TextButton(onClick = { CamwichSession.active?.leaveMedia() }) { Text("Back") }
         Text(title, style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
-        if (session.recording) Text(if (session.linked) "● REC" else "● REC · not connected")
+        if (session.recording) {
+            if (!session.linked) Text("● REC · not connected")
+            else if (session.remoteStatusFresh) Text("● REC  ${recordingTime(recordingElapsed(session))}")
+        }
         if (!session.linked) {
             AssistChip(onClick = { CamwichSession.active?.showPrompt() }, label = { Text(session.headline) })
         }
-        if (media.recent != null && media.recent != media.viewing?.ref) {
-            TextButton(onClick = { CamwichSession.active?.openLatestClip() }) { Text("Replay") }
+        val recent = media.recent
+        if (recent != null && recent != media.viewing?.ref) {
+            TextButton(onClick = { CamwichSession.active?.openLatestClip() },
+                enabled = clipAccessible(recent, session.linked)) { Text("Replay") }
         }
     }
     SessionWarnings(session)
+}
+
+@Composable
+private fun clipAccessible(ref: ClipRef, linked: Boolean): Boolean {
+    val offline by produceState(false, ref, linked) {
+        value = !linked && CamwichSession.active?.availableOffline(ref) == true
+    }
+    return linked || offline
 }

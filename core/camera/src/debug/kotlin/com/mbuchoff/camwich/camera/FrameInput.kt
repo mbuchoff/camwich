@@ -16,6 +16,10 @@ object CameraFixtures {
     internal var rejectedLens: String? = null
     internal var rejectedHeight: Int? = null
     @Volatile var storageFull = false
+    @Volatile var failClipPublication = false
+    @Volatile var failCameraConstruction = false
+    @Volatile var interruptRecording = false
+    @Volatile var clipQueryFailure: String? = null
     private class Gate(val stage: String) {
         val reached = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
@@ -24,7 +28,7 @@ object CameraFixtures {
 
     fun holdRecording(stage: String) {
         check(gate == null)
-        require(stage in setOf("preparation", "finalize", "publication"))
+        require(stage in setOf("preparation", "finalize", "publication", "camera-open"))
         gate = Gate(stage)
     }
 

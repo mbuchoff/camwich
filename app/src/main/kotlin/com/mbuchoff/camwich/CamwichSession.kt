@@ -62,6 +62,7 @@ internal data class SessionState(
     val canForget: Boolean = false,
     val recMs: Long = 0,
     val recReceivedAt: Long? = null,
+    val remoteStatusFresh: Boolean = false,
     val lens: String = "",
     val lensButtons: List<LensButton> = emptyList(),
     val zoom: Float = 1f,
@@ -69,8 +70,19 @@ internal data class SessionState(
     val zoomMax: Float = 1f,
     val cameraReady: Boolean = false,
     val error: String? = null,
+    val commandError: String? = null,
     val stopUnconfirmed: Boolean = false,
     val lastClip: String? = null
+)
+
+internal fun SessionState.recordingStartError(): String? = when {
+    !linked -> "Connect the remote to start recording"
+    role == Role.REMOTE && !remoteStatusFresh -> "Wait for the camera status"
+    else -> null
+}
+
+private fun canRecordWithWarning(error: String): Boolean = error in setOf(
+    "Storage full", "Storage full · could not save recording", "Could not start recording", "Could not save recording"
 )
 
 class CamwichSession : LifecycleService() {
@@ -88,13 +100,14 @@ class CamwichSession : LifecycleService() {
     private var direct: DirectLink? = null
     @Volatile private var connected: PeerConnection? = null
     @Volatile private var camera: CameraEngine? = null
+    private var openingCamera: CameraEngine? = null
     private var clips: ClipLibrary? = null
     private var media: ClipMedia? = null
     private var firstLiveFrame = true
     private var lastStatusAt = 0L
     private var previousStatus: CameraStatus? = null
     private val commands = SessionCommands({ pair }, ::swap, ::runCommand, failure = ::commandFailure,
-        reconcile = { if (connected === it) connected?.close() })
+        reconcile = { if (connected === it) connected?.close() }, latchStop = ::latchRecordingStop)
     private val platformEvents = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
@@ -109,6 +122,7 @@ class CamwichSession : LifecycleService() {
 
     override fun onCreate() {
         super.onCreate()
+        fillPreview.value = false
         active = this
         registerReceiver(platformEvents, IntentFilter(Intent.ACTION_SHUTDOWN).apply {
             addAction(WifiManager.WIFI_STATE_CHANGED_ACTION)
@@ -155,7 +169,9 @@ class CamwichSession : LifecycleService() {
         val local = try {
             withContext(Dispatchers.IO) { SessionLimits.openIdentity(this@CamwichSession) }
         } catch (error: Exception) {
-            if (error !is java.security.GeneralSecurityException && error !is java.security.ProviderException) throw error
+            if (error !is java.security.GeneralSecurityException && error !is java.security.ProviderException &&
+                error !is java.io.IOException && error !is SecurityException
+            ) throw error
             initializing = false
             state.update { it.copy(headline = "Could not open the Camwich identity", waitingForTap = false) }
             return
@@ -255,7 +271,13 @@ class CamwichSession : LifecycleService() {
         val version = peer.getInt("v")
         if (version != Tap.VERSION) {
             val name = Tap.shortName(peer.optString("name")).ifBlank { "the other phone" }
-            scope.launch { if (acceptingTap()) showVersionMismatch(name, version) }
+            scope.launch {
+                if (!acceptingTap()) return@launch
+                val saved = pair
+                val samePair = saved != null && peer.optString("phone") == saved.peer.id &&
+                    peer.optString("pair") == saved.id
+                if (localRecording() && !samePair) blockedTap() else showVersionMismatch(name, version)
+            }
             return null
         }
         if (localRecording() && (peer.getString("phone") != before?.peer?.id || peer.getString("pair") != before?.id)) {
@@ -282,7 +304,7 @@ class CamwichSession : LifecycleService() {
     private fun localRecording() = camera?.isRecording() == true
 
     private fun showUnpairedWifiState() {
-        if (pair != null) return
+        if (pair != null || !state.value.nfcReady) return
         val enabled = getSystemService(WifiManager::class.java)?.isWifiEnabled == true
         state.update { it.copy(headline = if (enabled) "Tap phones to pair" else "Turn on Wi-Fi to connect") }
     }
@@ -292,11 +314,13 @@ class CamwichSession : LifecycleService() {
     }
 
     private fun commandFailure(message: String) {
-        state.update { it.copy(error = message, stopUnconfirmed = it.stopUnconfirmed || message == "STOP not confirmed") }
+        state.update {
+            if (message == "STOP not confirmed") it.copy(stopUnconfirmed = true) else it.copy(commandError = message)
+        }
     }
 
     internal fun dismissStopWarning() {
-        state.update { it.copy(stopUnconfirmed = false, error = it.error.takeUnless { it == "STOP not confirmed" }) }
+        state.update { it.copy(stopUnconfirmed = false) }
     }
 
     private fun savePair(next: Pairing?): Boolean {
@@ -387,10 +411,12 @@ class CamwichSession : LifecycleService() {
         state.update {
             val current = if (it.role == role) it else SessionState(nfcReady = it.nfcReady, previewEpoch = it.previewEpoch)
             current.copy(linked = true, role = role, peer = name, previewEpoch = current.previewEpoch + 1,
-                headline = "Connected to $name", waitingForTap = false, canForget = false)
+                headline = "Connected to $name", waitingForTap = false, canForget = false, commandError = null,
+                remoteStatusFresh = false, cameraReady = role == Role.CAMERA && current.cameraReady,
+                error = current.error.takeIf { role == Role.CAMERA })
         }
         log.write("linked TLS 1.3 expected peer role=${role.wire} host=${saved.host} epoch=${state.value.previewEpoch}")
-        refreshCameraPermission()
+        refreshCameraPermission(refreshSavedClip = true)
         return true
     }
 
@@ -401,7 +427,7 @@ class CamwichSession : LifecycleService() {
         state.update { it.copy(headline = "Update Camwich on $target$detail", waitingForTap = false) }
     }
 
-    internal fun refreshCameraPermission() {
+    internal fun refreshCameraPermission(refreshSavedClip: Boolean = false) {
         val isCamera = state.value.role == Role.CAMERA
         val needs = isCamera && !(has(permission.CAMERA) && has(permission.RECORD_AUDIO))
         state.update { it.copy(needsCamera = needs) }
@@ -416,17 +442,36 @@ class CamwichSession : LifecycleService() {
         if (needs) {
             sendStatus(CameraStatus(error = "Waiting for camera permission on ${identity?.phone?.name}"))
         } else if (state.value.linked) {
+            val library = clips ?: return
+            val engine = camera ?: createCamera(library).also { camera = it }
+            if (openingCamera === engine) return
+            openingCamera = engine
             scope.launch {
-                val library = clips ?: return@launch
-                val engine = camera ?: CameraEngine(
-                    this@CamwichSession, this@CamwichSession, scope, library,
-                    ::cameraStatus, ::lenses, ::localFrame, log::write
-                ).also { camera = it }
-                engine.open()
-                engine.sendLenses()
-                sendStatus(engine.currentStatus())
+                try {
+                    engine.open(refreshSavedClip)
+                    if (ownsCamera(engine)) {
+                        engine.sendLenses()
+                        sendStatus(engine.currentStatus())
+                    }
+                } finally {
+                    if (openingCamera === engine) openingCamera = null
+                }
             }
         }
+    }
+
+    private fun ownsCamera(engine: CameraEngine) = camera === engine && state.value.role == Role.CAMERA
+
+    private fun createCamera(library: ClipLibrary): CameraEngine {
+        lateinit var engine: CameraEngine
+        engine = CameraEngine(
+            this, this, scope, library,
+            { if (ownsCamera(engine)) cameraStatus(it) },
+            { list, min, max -> if (ownsCamera(engine)) lenses(list, min, max) },
+            { if (ownsCamera(engine)) localFrame(it) },
+            log::write
+        )
+        return engine
     }
 
     internal fun recordUi(event: String) {
@@ -435,6 +480,7 @@ class CamwichSession : LifecycleService() {
 
     internal fun openClips() = media?.showClips()
     internal fun openLatestClip() = media?.showRecent()
+    internal fun retryReplay() = media?.retryViewer()
     internal fun selectClip(ref: ClipRef) = media?.select(ref)
     internal fun nextClips() = media?.nextPage()
     internal fun retryClips() = media?.retryPages()
@@ -454,7 +500,11 @@ class CamwichSession : LifecycleService() {
             val command = JSONObject().put("do", action)
             lens?.let { command.put("lens", it) }
             zoom?.let { command.put("zoom", it.toDouble()) }
+            val startError = current.recordingStartError().takeIf { action == "rec" }
             val result = when {
+                startError != null -> CommandResult(startError)
+                action == "stop" && current.role == Role.REMOTE && !current.remoteStatusFresh ->
+                    CommandResult("Wait for the camera status")
                 action == "swap" && (current.recording || localRecording()) -> CommandResult("Stop recording before swapping")
                 action == "swap" || current.role == Role.REMOTE -> commands.send(action, lens, zoom, finalZoom)
                 else -> runCommand(command, pressedAt)
@@ -477,24 +527,27 @@ class CamwichSession : LifecycleService() {
         }
         if (state.value.role != Role.CAMERA) return CommandResult("This phone is the remote")
         return when (action) {
-            "rec" -> CommandResult(when {
-                !state.value.linked -> "Connect the remote to start recording"
+            "rec" -> CommandResult(state.value.recordingStartError() ?: when {
                 stopReason != null -> "Camwich is closing"
                 commands.swapping -> "Wait for Swap before recording"
                 engine == null -> "Camera is unavailable"
                 else -> engine.startRecording(requestedAt)
             })
-            "stop" -> {
-                if (engine?.isRecording() == true) {
-                    val clip = engine.stopRecording()
-                    if (clip != null) CommandResult(clip = clip.id) else CommandResult("Could not save recording")
-                } else CommandResult()
-            }
+            "stop" -> latchRecordingStop()?.invoke() ?: CommandResult()
             "lens" -> CommandResult(engine?.let { it.select(body.getString("lens")) }
                 ?: if (engine == null) "Camera is unavailable" else null)
             "zoom" -> CommandResult(engine?.let { it.zoom(body.getDouble("zoom").toFloat()) }
                 ?: if (engine == null) "Camera is unavailable" else null)
             else -> CommandResult("Unknown command")
+        }
+    }
+
+    private fun latchRecordingStop(): (suspend () -> CommandResult)? {
+        if (state.value.role != Role.CAMERA) return null
+        val pending = camera?.requestRecordingStop() ?: return null
+        return {
+            val saved = pending.await()
+            if (saved != null) CommandResult(clip = saved.clip?.id) else CommandResult("Could not save recording")
         }
     }
 
@@ -506,14 +559,17 @@ class CamwichSession : LifecycleService() {
         if (current.swaps == Long.MAX_VALUE) return CommandResult("Couldn't save the new role")
         val updated = current.withRole(current.role.other(), current.swaps + 1)
         if (!savePair(updated)) return CommandResult("Couldn't save the new role")
-        camera?.close()
+        commands.invalidatePendingZoom()
+        val previousCamera = camera
         camera = null
+        previousCamera?.close()
         frame.value = null
         previousStatus = null
         firstLiveFrame = true
         state.update {
             it.copy(role = updated.role, lensButtons = emptyList(), cameraReady = false, recording = false,
-                error = null, lastClip = null, needsCamera = false, previewEpoch = it.previewEpoch + 1)
+                error = null, commandError = null, remoteStatusFresh = false, lastClip = null, needsCamera = false,
+                previewEpoch = it.previewEpoch + 1)
         }
         log.write("roles swapped; role=${updated.role.wire} host=${updated.host}")
         return CommandResult(afterReply = {
@@ -601,7 +657,8 @@ class CamwichSession : LifecycleService() {
                     it.copy(recording = recording, recMs = status.getLong("recMs"),
                         recReceivedAt = if (recording) SystemClock.elapsedRealtime() else null,
                         lens = status.getString("lens"), zoom = status.getDouble("zoom").toFloat(),
-                        cameraReady = error == null || status.getBoolean("rec"),
+                        remoteStatusFresh = true,
+                        cameraReady = recording || error == null || canRecordWithWarning(error),
                         error = error, lastClip = latest,
                         stopUnconfirmed = it.stopUnconfirmed && (recording || latest == null || latest == it.lastClip))
                 }
@@ -610,7 +667,6 @@ class CamwichSession : LifecycleService() {
                 if (state.value.role != Role.REMOTE) return
                 val incoming = LiveFrame.decode(packet)
                 frame.value = incoming.jpeg
-                state.update { if (it.cameraReady) it else it.copy(cameraReady = true) }
                 if (firstLiveFrame) {
                     firstLiveFrame = false
                     log.write("first live frame received epoch=${state.value.previewEpoch}")
@@ -642,6 +698,7 @@ class CamwichSession : LifecycleService() {
                     else -> "Reconnecting…"
                 },
                 linked = false, role = saved.role, peer = it.peer ?: saved.peer.name, recReceivedAt = null,
+                remoteStatusFresh = false,
                 waitingForTap = true, canForget = true
             )
         }
@@ -720,6 +777,7 @@ class CamwichSession : LifecycleService() {
         private const val STOP = "com.mbuchoff.camwich.STOP"
         private const val PAIR_BLOCKED = "Stop and save before pairing a different phone"
         val state = MutableStateFlow(SessionState())
+        val fillPreview = MutableStateFlow(false)
         val frame = MutableStateFlow<ByteArray?>(null)
         val mediaState = MutableStateFlow(MediaState())
         val onScreen = MutableStateFlow(false)

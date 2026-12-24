@@ -183,6 +183,7 @@ internal class LocalPeerFixture(name: String) : AutoCloseable {
             val data = if (packet.type == Wire.Type.CLIP_DATA) {
                 val clip = ClipData.decode(packet)
                 JSONObject().put("size", packet.data.size).put("clip", clip.clip).put("total", clip.total)
+                    .put("offset", clip.offset).put("bytes", clip.data.size)
             } else packet.json()
             JSONObject().put("type", packet.type?.name).put("body", data).put("atMs", arrival.atMs)
         })

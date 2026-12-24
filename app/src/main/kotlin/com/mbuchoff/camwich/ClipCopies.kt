@@ -15,6 +15,7 @@ internal class ClipCopies(
     init {
         directory.mkdirs()
         directory.listFiles()?.filter { it.name.startsWith("temporary-") }?.forEach(File::delete)
+        prune(watching = null)
     }
 
     fun has(ref: ClipRef): Boolean = paths(ref, temporary = false).first.isFile
@@ -46,6 +47,9 @@ internal class ClipCopies(
 
     fun isTemporary(total: Long) = total > maxBytes
 
+    fun fits(total: Long, offset: Long) =
+        total - offset <= (availableBytes() - RESERVE).coerceAtLeast(0)
+
     fun append(
         ref: ClipRef, chunk: ClipData, selectedAt: Long = System.currentTimeMillis(),
         activeViewer: () -> ClipRef? = { null }
@@ -58,8 +62,7 @@ internal class ClipCopies(
         }
         if (file.isFile) return Progress(file = file)
         require(partial.length() == chunk.offset) { "Copy offset changed" }
-        val free = availableBytes()
-        if (chunk.total - chunk.offset > (free - RESERVE).coerceAtLeast(0)) {
+        if (!fits(chunk.total, chunk.offset)) {
             partial.delete()
             return Progress(error = "Not enough space on this phone")
         }

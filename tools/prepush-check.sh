@@ -14,7 +14,11 @@ def git(*args):
 
 protected = re.compile(rb"(^|/)(?:\.signing|\.gradle|build)(?:/|$)|(?:^|/)local\.properties$|\.(?:jks|keystore)$|(?:^|/)[^/]*backup[^/]*\.xml$", re.I)
 pat = re.compile(rb"\b(?:github_pat_[a-zA-Z0-9_]{20,}|gh[pousr]_[a-zA-Z0-9]{20,})\b")
-text_secret = re.compile(rb"\b(?:github_pat_[a-zA-Z0-9_]{20,}|gh[pousr]_[a-zA-Z0-9]{20,})\b|(?i:password|passphrase|storePassword|keyPassword)\s*[:=]\s*['\"]?[a-zA-Z0-9_+./!@#%-]{12,}")
+literal = rb"[a-zA-Z0-9_+./!@#%-]{12,}"
+text_secret = re.compile(
+    rb"(?im)\b(?:password|passphrase|storePassword|keyPassword)[ \t]*[:=][ \t]*"
+    rb"(?:['\"]" + literal + rb"['\"]|" + literal + rb"(?=[ \t]*(?:$|[,}\]])))"
+)
 json_decoder = json.JSONDecoder()
 
 def contains_pair_record(payload):
@@ -38,10 +42,15 @@ def private_values():
     root = Path(git("rev-parse", "--show-toplevel").decode().strip())
     signing = (Path(configured) if configured else root.parent / ".signing") / "keystore.properties"
     if signing.is_file():
-        for line in signing.read_text().splitlines():
-            key, separator, value = line.partition("=")
-            if separator and key.strip() in {"storePassword", "keyPassword"}:
-                values.append(value.strip().encode())
+        for line in signing.read_bytes().splitlines():
+            line = line.lstrip(b" \t\f")
+            if not line or line.startswith((b"#", b"!")):
+                continue
+            prop = re.fullmatch(rb"([A-Za-z][\w.-]*)[ \t\f]*=[ \t\f]*([^\\]*)", line)
+            if not prop:
+                sys.exit("Signing properties must use single-line key=value entries without Java escapes.")
+            if prop[1] in {b"storePassword", b"keyPassword"}:
+                values.append(prop[2].decode("iso-8859-1").encode())
     candidate = os.environ.get("GITHUB_PAT_MBUCHOFF")
     if candidate:
         values.append(candidate.encode())
@@ -53,7 +62,7 @@ def private_values():
 values = private_values()
 
 def has_secret(payload):
-    return text_secret.search(payload) or contains_private_value(payload)
+    return contains_private_value(payload) or (b"\0" not in payload and text_secret.search(payload))
 
 
 def contains_private_value(payload):
@@ -89,7 +98,7 @@ for commit in commits:
         if protected.search(path):
             sys.exit(f"Commit {sha[:12]} contains a protected path.")
         if object_type == b"blob" and oid not in checked_blobs:
-            if contains_private_value(git("cat-file", "blob", oid.decode("ascii"))):
+            if has_secret(git("cat-file", "blob", oid.decode("ascii"))):
                 sys.exit(f"Commit {sha[:12]} contains a possible credential in a tracked file.")
             checked_blobs.add(oid)
 PY

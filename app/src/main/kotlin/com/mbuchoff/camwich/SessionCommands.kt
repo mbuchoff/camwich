@@ -17,7 +17,8 @@ internal class SessionCommands(
     private val runLocal: suspend (JSONObject, Long) -> CommandResult,
     private val failure: (String) -> Unit,
     private val nowMs: () -> Long = SystemClock::elapsedRealtime,
-    private val reconcile: (ControlChannel) -> Unit = {}
+    private val reconcile: (ControlChannel) -> Unit = {},
+    private val latchStop: () -> (suspend () -> CommandResult)? = { null }
 ) {
     private class Pending(
         val action: String,
@@ -30,6 +31,7 @@ internal class SessionCommands(
     private var peer: ControlChannel? = null
     private var id = 0L
     private var highestReceived = 0L
+    private var preparingRecOn: ControlChannel? = null
     private var lastZoom = -100L
     private var lastZoomRatio: Float? = null
     private var zoomRequest = 0L
@@ -39,8 +41,13 @@ internal class SessionCommands(
         peer = connection
         answered.clear()
         lastZoom = -100
-        lastZoomRatio = null
+        invalidatePendingZoom()
         highestReceived = 0
+    }
+
+    fun invalidatePendingZoom() {
+        zoomRequest++
+        lastZoomRatio = null
     }
 
     fun close(connection: ControlChannel) {
@@ -74,7 +81,11 @@ internal class SessionCommands(
                     if (peer !== connection || request != zoomRequest) return CommandResult()
                 }
             }
-            "swap" -> if (swapping) return CommandResult()
+            "lens" -> invalidatePendingZoom()
+            "swap" -> {
+                if (swapping) return CommandResult()
+                invalidatePendingZoom()
+            }
         }
         val commandId = ++id
         val command = JSONObject().put("id", commandId).put("do", action)
@@ -105,28 +116,43 @@ internal class SessionCommands(
         val commandId = body.getLong("id")
         require(commandId > 0)
         when (packet.type) {
-            Wire.Type.COMMAND -> incoming.withLock {
-                if (peer !== connection) return@withLock
-                answered[commandId]?.let {
-                    connection.sendControl(it)
-                    return@withLock
+            Wire.Type.COMMAND -> {
+                if (peer !== connection) return
+                val fresh = commandId > highestReceived
+                if (fresh) highestReceived = commandId
+                val action = body.optString("do")
+                // A STOP received during REC preparation must survive the link closing.
+                // Capture the result of that recording so the queued reply cannot stop a later one.
+                val stop = if (fresh && action == "stop" && preparingRecOn === connection) latchStop() else null
+                incoming.withLock {
+                    if (peer !== connection) return@withLock
+                    answered[commandId]?.let {
+                        connection.sendControl(it)
+                        return@withLock
+                    }
+                    if (!fresh) {
+                        val expired = JSONObject().put("id", commandId).put("ok", false).put("error", "Command expired")
+                        connection.sendControl(Wire.packet(Wire.Type.ANSWER, expired))
+                        return@withLock
+                    }
+                    val result = if (stop != null) stop() else {
+                        if (action == "rec") preparingRecOn = connection
+                        try {
+                            runLocal(body, receivedAt)
+                        } finally {
+                            preparingRecOn = null
+                        }
+                    }
+                    if (peer !== connection) return@withLock
+                    val answer = JSONObject().put("id", commandId).put("ok", result.error == null)
+                    result.error?.let { answer.put("error", it) }
+                    result.clip?.let { answer.put("clip", it) }
+                    val reply = Wire.packet(Wire.Type.ANSWER, answer)
+                    answered[commandId] = reply
+                    if (answered.size > 256) answered.remove(answered.keys.first())
+                    connection.sendControl(reply)
+                    result.afterReply?.invoke()
                 }
-                if (commandId <= highestReceived) {
-                    val expired = JSONObject().put("id", commandId).put("ok", false).put("error", "Command expired")
-                    connection.sendControl(Wire.packet(Wire.Type.ANSWER, expired))
-                    return@withLock
-                }
-                highestReceived = commandId
-                val result = runLocal(body, receivedAt)
-                if (peer !== connection) return@withLock
-                val answer = JSONObject().put("id", commandId).put("ok", result.error == null)
-                result.error?.let { answer.put("error", it) }
-                result.clip?.let { answer.put("clip", it) }
-                val reply = Wire.packet(Wire.Type.ANSWER, answer)
-                answered[commandId] = reply
-                if (answered.size > 256) answered.remove(answered.keys.first())
-                connection.sendControl(reply)
-                result.afterReply?.invoke()
             }
             Wire.Type.ANSWER -> {
                 if (peer !== connection) return

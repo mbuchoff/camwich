@@ -3,6 +3,7 @@ package com.mbuchoff.camwich
 import android.Manifest.permission
 import android.content.ComponentName
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.nfc.NfcAdapter
@@ -14,7 +15,6 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.activity.viewModels
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -32,6 +32,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -39,24 +40,18 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.colorResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.ViewModel
 import androidx.lifecycle.lifecycleScope
 import com.mbuchoff.camwich.pairing.PairDuty
 import com.mbuchoff.camwich.pairing.Role
 import kotlinx.coroutines.launch
 
-internal class SessionViewModel : ViewModel() {
-    val state = CamwichSession.state
-    var fillPreview by mutableStateOf(false)
-}
-
 class MainActivity : ComponentActivity() {
-    private val model by viewModels<SessionViewModel>()
     private val permissionHistory by lazy { getSharedPreferences("permissions", MODE_PRIVATE) }
     private var permissionDialogOpen = false
     private var resumed = false
@@ -86,15 +81,26 @@ class MainActivity : ComponentActivity() {
             }
         }
         lifecycleScope.launch {
-            model.state.collect { state ->
+            CamwichSession.state.collect { state ->
+                val orientation = if (state.role == Role.CAMERA && state.recording) {
+                    ActivityInfo.SCREEN_ORIENTATION_LOCKED
+                } else ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+                if (requestedOrientation != orientation) requestedOrientation = orientation
                 updateNfc(state)
                 if (state.needsCamera && resumed) updateSession()
             }
         }
         setContent {
-            val state by model.state.collectAsState()
+            val state by CamwichSession.state.collectAsState()
             val media by CamwichSession.mediaState.collectAsState()
+            val fillPreview by CamwichSession.fillPreview.collectAsState()
             val replayState = rememberSaveableStateHolder()
+            val viewingSession = media.viewing?.sessionId
+            var previousViewing by rememberSaveable { mutableStateOf<Long?>(null) }
+            LaunchedEffect(viewingSession) {
+                previousViewing?.takeIf { it != viewingSession }?.let(replayState::removeState)
+                previousViewing = viewingSession
+            }
             BackHandler(media.screen != RemoteScreen.LIVE) { CamwichSession.active?.leaveMedia() }
             var forget by remember { mutableStateOf(false) }
             var forgetError by remember { mutableStateOf<String?>(null) }
@@ -113,15 +119,14 @@ class MainActivity : ComponentActivity() {
                     val route = sessionScreen(state, media, nearby)
                     SideEffect { recordScreen(route, state) }
                     if (route == SessionScreen.REPLAY) {
-                        val ref = requireNotNull(media.viewing).ref
-                        replayState.SaveableStateProvider("${ref.phoneId}:${ref.id}") {
+                        replayState.SaveableStateProvider(requireNotNull(viewingSession)) {
                             ReplayScreen(state, media, screen)
                         }
                     } else if (route == SessionScreen.CLIPS) {
                         ClipsScreen(state, media, screen)
                     } else if (route == SessionScreen.LIVE) {
                         key(state.previewEpoch) {
-                            LiveScreen(state, media, model.fillPreview, { model.fillPreview = !model.fillPreview }, screen)
+                            LiveScreen(state, media, fillPreview, { CamwichSession.fillPreview.value = !fillPreview }, screen)
                         }
                     } else Column(
                         modifier = Modifier.safeDrawingPadding().padding(24.dp),
@@ -146,15 +151,15 @@ class MainActivity : ComponentActivity() {
                             style = MaterialTheme.typography.titleLarge,
                             textAlign = TextAlign.Center
                         )
-                        if (!nearby || state.needsCamera && state.linked) {
+                        val needsSettings = !nearby || state.needsCamera && state.linked
+                        if (needsSettings) {
                             Button(onClick = ::openSettings) { Text("Open settings") }
-                        } else if (state.waitingForTap) {
-                            if (state.role == Role.CAMERA && state.recording) {
-                                Text("● REC  ${recordingTime(state.recMs)}")
-                                Button(onClick = { CamwichSession.active?.action("stop") }) { Text("Stop and save") }
-                            } else {
-                                Text("Open Camwich on both phones and touch them together.", textAlign = TextAlign.Center)
-                            }
+                        }
+                        if (state.role == Role.CAMERA && state.recording) {
+                            Text("● REC  ${recordingTime(state.recMs)}")
+                            Button(onClick = { CamwichSession.active?.action("stop") }) { Text("Stop and save") }
+                        } else if (!needsSettings && state.waitingForTap) {
+                            Text("Open Camwich on both phones and touch them together.", textAlign = TextAlign.Center)
                         }
                         SessionWarnings(state)
                     }
@@ -191,7 +196,7 @@ class MainActivity : ComponentActivity() {
         resumed = false
         if (PairCard.duty === duty) PairCard.duty = null
         CamwichSession.onScreen.value = false
-        updateNfc(model.state.value)
+        updateNfc(CamwichSession.state.value)
         CamwichSession.active?.recordUi("ui activity paused")
         super.onPause()
     }
@@ -224,7 +229,7 @@ class MainActivity : ComponentActivity() {
             requestPermissions.launch(firstLaunch.toTypedArray())
             return
         }
-        val current = model.state.value
+        val current = CamwichSession.state.value
         if (current.linked && current.needsCamera && !cameraPrompted) {
             val missing = listOf(permission.CAMERA, permission.RECORD_AUDIO)
                 .filterNot { has(it) || permissionHistory.getBoolean(it, false) }

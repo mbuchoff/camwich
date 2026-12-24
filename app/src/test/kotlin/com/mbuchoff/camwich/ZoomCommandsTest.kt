@@ -6,6 +6,7 @@ import org.json.JSONObject
 import org.junit.Test
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.withTimeout
@@ -37,6 +38,36 @@ class ZoomCommandsTest {
         final.await()
         Unit
     }
+
+    @Test
+    fun `selecting a lens preset cancels the Remote's queued final pinch zoom`() = runBlocking {
+        assertEquals(listOf("zoom", "lens"), commandsAfterPinch { it.send("lens", lens = "main") })
+    }
+
+    @Test
+    fun `requesting Swap cancels the Remote's queued final pinch zoom`() = runBlocking {
+        assertEquals(listOf("zoom", "swap"), commandsAfterPinch { it.send("swap") })
+    }
+
+    private suspend fun commandsAfterPinch(change: suspend (SessionCommands) -> Unit): List<String> = coroutineScope {
+        var now = 0L
+        val sent = mutableListOf<String>()
+        val link = ControlChannel {
+            sent.add(it.json().getString("do"))
+            false
+        }
+        val commands = SessionCommands({ null }, { error("Unexpected Swap") }, { _, _ -> error("Unexpected inbound command") },
+            failure = {}, nowMs = { now })
+        commands.open(link)
+        commands.send("zoom", zoom = 2f)
+        now = 20
+        val final = async(start = CoroutineStart.UNDISPATCHED) { commands.send("zoom", zoom = 2.5f, finalZoom = true) }
+        change(commands)
+        now = 100
+        final.await()
+        sent
+    }
+
     @Test
     fun `zoom requests every eight milliseconds send ten zoom commands in each complete second`() = runBlocking {
         var now = 0L

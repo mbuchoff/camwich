@@ -34,6 +34,7 @@ import androidx.lifecycle.LifecycleOwner
 import com.mbuchoff.camwich.protocol.LiveFrame
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -77,9 +78,9 @@ class CameraEngine(
     private var activeLens: Lens? = null
     private var status = CameraStatus()
     private var target: ClipLibrary.RecordingTarget? = null
-    @Volatile private var finishing: CompletableDeferred<Clip?>? = null
+    @Volatile private var finishing: CompletableDeferred<ClipLibrary.PublishedRecording?>? = null
     private var recordingStop = RecordingStop()
-    private var stoppedForStorage = false
+    private var recordingStopWarning: String? = null
     private var calibration: Job? = null
     private var timer: Job? = null
     private var binding = false
@@ -106,11 +107,21 @@ class CameraEngine(
         if (finishing == null) updateRotation()
     }
 
-    suspend fun open() {
-        if (binding || camera != null || stopped) return
+    suspend fun open(refreshSavedClip: Boolean = false) {
+        if (binding || stopped) return
+        if (camera != null) {
+            if (refreshSavedClip) {
+                val previous = status.lastClip
+                readLatestClip().onSuccess { clip ->
+                    if (!stopped && status.lastClip == previous) publish(status.copy(lastClip = clip))
+                }
+            }
+            return
+        }
         binding = true
         try {
-            val newest = withContext(Dispatchers.IO) { runCatching { clips.page(null, 1).firstOrNull() }.getOrNull() }
+            CameraOptions.recordingStage("camera-open")
+            val newest = readLatestClip().getOrNull()
             val instance = getProvider()
             if (stopped) return
             if (status.lastClip == null) publish(status.copy(lastClip = newest))
@@ -125,6 +136,10 @@ class CameraEngine(
         } finally {
             binding = false
         }
+    }
+
+    private suspend fun readLatestClip(): Result<Clip?> = withContext(Dispatchers.IO) {
+        runCatching { clips.page(null, 1).firstOrNull() }
     }
 
     private suspend fun getProvider(): ProcessCameraProvider = suspendCancellableCoroutine { continuation ->
@@ -168,56 +183,69 @@ class CameraEngine(
                 if (!stopped) publish(status.copy(error = "Camera preview is unavailable"))
             } }
         )
-        val previewBuilder = Preview.Builder()
-            .setTargetRotation(rotation)
-            .setTargetFrameRate(Range(lens.mode.fps, lens.mode.fps))
-            .setResolutionSelector(ResolutionSelector.Builder()
-                .setAspectRatioStrategy(AspectRatioStrategy(AspectRatio.RATIO_16_9, AspectRatioStrategy.FALLBACK_RULE_AUTO))
-                .setResolutionStrategy(ResolutionStrategy(Size(640, 360), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER))
-                .build())
-        Camera2Interop.Extender(previewBuilder).setSessionCaptureCallback(object : CameraCaptureSession.CaptureCallback() {
-            override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
-                val id = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
-                if (physical != id) {
-                    physical = id
-                    if (id != null) recordEvent("active camera $id")
+        var useCases: Pair<Preview, VideoCapture<Recorder>>? = null
+        val opened = try {
+            CameraOptions.prepareUseCases()
+            val previewBuilder = Preview.Builder()
+                .setTargetRotation(rotation)
+                .setTargetFrameRate(Range(lens.mode.fps, lens.mode.fps))
+                .setResolutionSelector(ResolutionSelector.Builder()
+                    .setAspectRatioStrategy(AspectRatioStrategy(AspectRatio.RATIO_16_9, AspectRatioStrategy.FALLBACK_RULE_AUTO))
+                    .setResolutionStrategy(ResolutionStrategy(Size(640, 360), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER))
+                    .build())
+            Camera2Interop.Extender(previewBuilder).setSessionCaptureCallback(object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
+                    val id = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
+                    if (physical != id) {
+                        physical = id
+                        if (id != null) recordEvent("active camera $id")
+                    }
                 }
-            }
-        })
-        val live = previewBuilder.build().apply { setSurfaceProvider(effect::provideSurface) }
-        val capture = Recorder.Builder()
-            .setVideoCapabilitiesSource(lens.capabilitiesSource)
-            .setQualitySelector(QualitySelector.from(lens.quality))
-            .build()
-        val recordingUseCase = VideoCapture.Builder(capture)
-            .setTargetRotation(rotation)
-            .setMirrorMode(MirrorMode.MIRROR_MODE_ON_FRONT_ONLY)
-            .setTargetFrameRate(Range(lens.mode.fps, lens.mode.fps))
-            .build()
-        val group = UseCaseGroup.Builder().addUseCase(live).addUseCase(recordingUseCase).addEffect(effect.cameraEffect).build()
-        val opened = runCatching { CameraOptions.bind(lens) { instance.bindToLifecycle(owner, lens.selector, group) } }.getOrNull()
-        if (opened == null) {
-            runCatching { instance.unbind(live, recordingUseCase) }
+            })
+            val live = previewBuilder.build().apply { setSurfaceProvider(effect::provideSurface) }
+            val capture = Recorder.Builder()
+                .setVideoCapabilitiesSource(lens.capabilitiesSource)
+                .setQualitySelector(QualitySelector.from(lens.quality))
+                .build()
+            val recordingUseCase = VideoCapture.Builder(capture)
+                .setTargetRotation(rotation)
+                .setMirrorMode(MirrorMode.MIRROR_MODE_ON_FRONT_ONLY)
+                .setTargetFrameRate(Range(lens.mode.fps, lens.mode.fps))
+                .build()
+            val group = UseCaseGroup.Builder().addUseCase(live).addUseCase(recordingUseCase).addEffect(effect.cameraEffect).build()
+            useCases = live to recordingUseCase
+            CameraOptions.bind(lens) { instance.bindToLifecycle(owner, lens.selector, group) }
+        } catch (_: Exception) {
+            useCases?.let { (live, recording) -> runCatching { instance.unbind(live, recording) } }
             effect.close()
             return false
         }
+        val (live, recordingUseCase) = checkNotNull(useCases)
         camera = opened
         preview = live
         video = recordingUseCase
-        recorder = capture
+        recorder = recordingUseCase.output
         processor = effect
         activeLens = lens
         opened.cameraInfo.cameraState.observe(owner) { cameraState ->
             if (camera !== opened || stopped) return@observe
             when {
                 cameraState.error != null -> {
-                    publish(status.copy(ready = false, error = "Camera in use by another app"))
-                    if (finishing != null) scope.launch { stopRecording() }
+                    cameraLost()
                 }
-                cameraState.type == CameraState.Type.OPEN -> publish(status.copy(ready = true, error = null))
+                cameraState.type == CameraState.Type.OPEN -> publish(status.copy(
+                    ready = true, error = recordingStopWarning.takeIf { finishing != null }
+                ))
             }
         }
         return true
+    }
+
+    private fun cameraLost() {
+        val warning = "Camera in use by another app"
+        if (finishing != null) recordingStopWarning = warning
+        publish(status.copy(ready = false, error = warning))
+        if (finishing != null) scope.launch { stopRecording() }
     }
 
     fun select(id: String): String? {
@@ -289,10 +317,10 @@ class CameraEngine(
         if (finishing != null) return@withContext null
         val capture = recorder ?: return@withContext "Camera is unavailable"
         if (!status.ready || stopped) return@withContext "Camera is unavailable"
-        val completion = CompletableDeferred<Clip?>()
+        val completion = CompletableDeferred<ClipLibrary.PublishedRecording?>()
         finishing = completion
         recordingStop = RecordingStop()
-        stoppedForStorage = false
+        recordingStopWarning = null
         firstFrameUs = Long.MAX_VALUE
         try {
             CameraOptions.recordingStage("preparation")
@@ -337,8 +365,8 @@ class CameraEngine(
                     while (finishing != null) {
                         delay(1_000)
                         if (withContext(Dispatchers.IO) { CameraOptions.freeBytes(clips) } < MIN_FREE) {
-                            stoppedForStorage = true
-                            if (!stopped) publish(status.copy(error = "Storage full"))
+                            if (recordingStopWarning == null) recordingStopWarning = "Storage full"
+                            if (!stopped) publish(status.copy(error = recordingStopWarning))
                             stopRecording()
                             break
                         }
@@ -346,7 +374,8 @@ class CameraEngine(
                 }
             }
             is VideoRecordEvent.Status -> if (!stopped) {
-                publish(status.copy(recording = true, recordingMs = elapsed, error = if (stoppedForStorage) "Storage full" else warning))
+                if (CameraOptions.interruptRecording()) cameraLost()
+                publish(status.copy(recording = true, recordingMs = elapsed, error = recordingStopWarning ?: warning))
             }
             is VideoRecordEvent.Finalize -> {
                 // The recorder can finalize after the service has released its camera and link.
@@ -363,31 +392,38 @@ class CameraEngine(
                     )
                     val completion = finishing
                     CameraOptions.recordingStage("publication")
-                    val clip = withContext(Dispatchers.IO) {
+                    val published = withContext(Dispatchers.IO) {
                         output?.let { runCatching { clips.finish(it, save, elapsed) }.getOrNull() }
                     }
+                    val reason = recordingStopWarning
                     val error = when {
-                        stoppedForStorage && clip == null -> "Storage full · could not save recording"
-                        clip == null -> "Could not save recording"
-                        stoppedForStorage || event.error == VideoRecordEvent.Finalize.ERROR_INSUFFICIENT_STORAGE -> "Storage full"
+                        reason != null && published == null -> "$reason · could not save recording"
+                        published == null -> "Could not save recording"
+                        reason != null -> reason
+                        event.error == VideoRecordEvent.Finalize.ERROR_INSUFFICIENT_STORAGE -> "Storage full"
                         event.error == VideoRecordEvent.Finalize.ERROR_SOURCE_INACTIVE -> "Camera in use by another app"
                         else -> null
                     }
                     finishing = null
                     if (!stopped) {
                         updateRotation()
-                        publish(status.copy(recording = false, recordingMs = 0, lastClip = clip ?: status.lastClip, error = error))
+                        val lastClip = if (published == null) status.lastClip else published.clip
+                        publish(status.copy(recording = false, recordingMs = 0, lastClip = lastClip, error = error))
                     }
-                    completion?.complete(clip)
+                    completion?.complete(published)
                 }
             }
         }
     }
 
-    suspend fun stopRecording(): Clip? {
+    fun requestRecordingStop(): Deferred<ClipLibrary.PublishedRecording?>? {
         val pending = finishing ?: return null
         recordingStop.request()
-        return pending.await()
+        return pending
+    }
+
+    suspend fun stopRecording() {
+        requestRecordingStop()?.await()
     }
 
     fun currentStatus() = status

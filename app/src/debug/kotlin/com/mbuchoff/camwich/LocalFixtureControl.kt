@@ -40,6 +40,7 @@ internal object LocalFixtureControl {
             "virtual-recording-hold" -> CameraFixtures.holdRecording(requireNotNull(intent.getStringExtra("stage"))).let { "ok" }
             "virtual-recording-held" -> CameraFixtures.recordingHeld().toString()
             "virtual-recording-release" -> CameraFixtures.releaseRecording().let { "ok" }
+            "virtual-refresh-camera" -> checkNotNull(app).refreshCameraPermission().let { "ok" }
             "virtual-reject-bind" -> {
                 CameraFixtures.rejectBinding(intent.getStringExtra("lens"), intent.getIntExtra("height", -1).takeIf { it >= 0 })
                 "ok"
@@ -48,8 +49,21 @@ internal object LocalFixtureControl {
                 ClipInput.failNextRead = true
                 "ok"
             }
+            "virtual-clip-read-pause" -> {
+                ClipInput.readPauseMs = intent.getIntExtra("pauseMs", 0).toLong().also { require(it in 0..250) }
+                "ok"
+            }
             "virtual-fail-clip-page" -> {
                 ClipInput.unavailablePage.set(intent.getStringExtra("before").orEmpty())
+                "ok"
+            }
+            "virtual-fail-clip-publication" -> {
+                CameraFixtures.failClipPublication = true
+                "ok"
+            }
+            "virtual-fail-clip-query" -> {
+                CameraFixtures.clipQueryFailure = intent.getStringExtra("fault")
+                    .also { require(it in setOf("sqlite", "stale")) }
                 "ok"
             }
             "virtual-storage-full" -> {
@@ -60,18 +74,39 @@ internal object LocalFixtureControl {
                 context.startForegroundService(Intent(context, CamwichSession::class.java).setAction("com.mbuchoff.camwich.STOP"))
                 "ok"
             }
+            "virtual-preview-fill" -> {
+                if (intent.hasExtra("fill")) CamwichSession.fillPreview.value = intent.getBooleanExtra("fill", false)
+                CamwichSession.fillPreview.value.toString()
+            }
             "virtual-fail-identity" -> {
-                SessionLimits.failIdentity = true
+                SessionLimits.identityFailure = (intent.getStringExtra("fault") ?: "provider")
+                    .also { require(it in setOf("provider", "io")) }
+                "ok"
+            }
+            "virtual-fail-camera-construction" -> {
+                CameraFixtures.failCameraConstruction = true
+                "ok"
+            }
+            "virtual-preview-workers" -> Thread.getAllStackTraces().keys.count { it.name == "Camwich preview" }.toString()
+            "virtual-lose-camera" -> {
+                CameraFixtures.interruptRecording = true
                 "ok"
             }
             "virtual-pending-row" -> {
+                val path = if (intent.getBooleanExtra("outsideLibrary", false)) "Movies/CamwichFixture/" else "Movies/Camwich/"
                 val values = ContentValues().apply {
                     put(MediaStore.Video.Media.DISPLAY_NAME, "camwich_fixture.mp4")
                     put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-                    put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/Camwich/")
+                    put(MediaStore.Video.Media.RELATIVE_PATH, path)
                     put(MediaStore.Video.Media.IS_PENDING, 1)
                 }
                 checkNotNull(context.contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)).toString()
+            }
+            "virtual-remove-outside-fixture" -> {
+                val row = Uri.parse(requireNotNull(intent.getStringExtra("uri")))
+                val where = "${MediaStore.Video.Media.RELATIVE_PATH} = ? AND ${MediaStore.Video.Media.OWNER_PACKAGE_NAME} = ? AND ${MediaStore.Video.Media.IS_PENDING} = 1"
+                check(context.contentResolver.delete(row, where, arrayOf("Movies/CamwichFixture/", context.packageName)) == 1)
+                "ok"
             }
             "virtual-row-exists" -> {
                 val row = Uri.parse(requireNotNull(intent.getStringExtra("uri")))
@@ -160,7 +195,10 @@ internal object LocalFixtureControl {
                 encode(JSONObject().put("phone", localPhone).put("peer", saved?.peer?.id)
                     .put("pair", saved?.id).put("host", saved?.host).put("role", saved?.role?.wire)
                     .put("swaps", saved?.swaps).put("linked", state.linked).put("headline", state.headline)
-                    .put("rec", state.recording).put("error", state.error).put("screen", media.screen.name)
+                    .put("nfcReady", state.nfcReady)
+                    .put("rec", state.recording)
+                    .put("error", if (state.stopUnconfirmed) "STOP not confirmed" else state.commandError ?: state.error)
+                    .put("screen", media.screen.name)
                     .put("instant", media.viewing?.instant != null).put("more", media.more)
                     .put("clips", JSONArray(media.clips.map {
                         JSONObject().put("id", it.ref.id).put("phone", it.ref.phoneId).put("time", it.clip.time)
@@ -187,7 +225,7 @@ internal object LocalFixtureControl {
                                 val copy = ParcelFileDescriptor.dup(target.descriptor.fileDescriptor)
                                 ParcelFileDescriptor.AutoCloseOutputStream(copy).use { source.copyTo(it) }
                             }
-                            checkNotNull(library.finish(target, save = true, durationMs = 1_000)).id
+                            checkNotNull(library.finish(target, save = true, durationMs = 1_000)?.clip).id
                         } catch (error: Exception) {
                             runCatching { library.finish(target, save = false, durationMs = 0) }
                             throw error
@@ -209,13 +247,16 @@ internal object LocalFixtureControl {
                 ReplayFixture.reset()
                 "ok"
             }
+            "virtual-hold-replay-index" -> ReplayFixture.holdIndex(intent.getBooleanExtra("held", true)).let { "ok" }
             "virtual-audio" -> encode(ReplayFixture.status())
             "virtual-clear" -> {
                 CameraFixtures.releaseRecording()
+                ReplayFixture.holdIndex(false)
                 CameraFixtures.rejectBinding(null, null)
                 CameraFixtures.capLens("main", null)
                 CameraFixtures.storageFull = false
                 ClipInput.failNextRead = false
+                ClipInput.readPauseMs = 0
                 val setup = peers.values.toList()
                 peers.clear()
                 withContext(Dispatchers.IO) { setup.forEach(LocalPeerFixture::close) }

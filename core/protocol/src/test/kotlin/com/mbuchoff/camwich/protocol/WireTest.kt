@@ -27,17 +27,18 @@ class WireTest {
     }
 
     @Test
-    fun `a clip data message preserves a resume offset beyond two GiB`() {
+    fun `encoding and decoding clip data preserves a resume byte offset beyond four GiB`() {
         val store = ByteArrayOutputStream()
-        Wire.write(DataOutputStream(store), ClipData("abc", ClipPart.VIDEO, 2_147_483_648L, 3_221_225_472L, byteArrayOf(11, 22, 33)).packet())
+        Wire.write(DataOutputStream(store),
+            ClipData("abc", ClipPart.VIDEO, 0x1_0102_0304L, 0x1_0203_0405L, byteArrayOf(11, 22, 33)).packet())
         val bytes = store.toByteArray()
         assertContentEquals(
-            byteArrayOf('D'.code.toByte(), 0, 0, 0, 24, 3, 97, 98, 99, 1, 0, 0, 0, 0, 128.toByte(), 0, 0, 0),
+            byteArrayOf('D'.code.toByte(), 0, 0, 0, 24, 3, 97, 98, 99, 1, 0, 0, 0, 1, 1, 2, 3, 4),
             bytes.copyOfRange(0, 18)
         )
         val decoded = ClipData.decode(Wire.read(DataInputStream(ByteArrayInputStream(bytes))))
-        assertEquals(2_147_483_648L, decoded.offset)
-        assertEquals(3_221_225_472L, decoded.total)
+        assertEquals(0x1_0102_0304L, decoded.offset)
+        assertEquals(0x1_0203_0405L, decoded.total)
         assertContentEquals(byteArrayOf(11, 22, 33), decoded.data)
     }
 

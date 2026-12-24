@@ -8,6 +8,7 @@ import java.util.concurrent.atomic.AtomicReference
 
 internal object ClipInput {
     @Volatile var failNextRead = false
+    @Volatile var readPauseMs = 0L
     val unavailablePage = AtomicReference<String?>()
 
     fun page(library: ClipLibrary, before: String?, limit: Int): List<Clip> {
@@ -19,6 +20,7 @@ internal object ClipInput {
     }
 
     fun read(input: InputStream, limit: Int): ByteArray {
+        if (readPauseMs > 0) Thread.sleep(readPauseMs)
         if (failNextRead) {
             failNextRead = false
             throw IOException("Fixture read interrupted")

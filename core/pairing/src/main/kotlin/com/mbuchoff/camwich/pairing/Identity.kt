@@ -5,6 +5,7 @@ import android.os.Build
 import android.provider.Settings
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import java.io.IOException
 import java.security.KeyPairGenerator
 import java.security.KeyStore
 import java.security.MessageDigest
@@ -33,8 +34,10 @@ class Identity private constructor(val phone: Phone, val key: KeyStore.PrivateKe
             }
             val key = store.getEntry(ALIAS, null) as KeyStore.PrivateKeyEntry
             val prefs = context.getSharedPreferences("identity", Context.MODE_PRIVATE)
-            val id = prefs.getString("phone", null) ?: Tap.randomId().also {
-                check(prefs.edit().putString("phone", it).commit())
+            val id = prefs.getString("phone", null) ?: Tap.randomId()
+            // A failed commit may leave the generated ID in the process's preference cache.
+            if (!prefs.edit().putString("phone", id).commit()) {
+                throw IOException("Could not persist the Camwich identity")
             }
             return Identity(Phone(id, currentName(context), fingerprint(key.certificate.publicKey)), key)
         }

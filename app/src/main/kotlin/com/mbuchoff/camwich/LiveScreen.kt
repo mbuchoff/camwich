@@ -60,6 +60,7 @@ internal fun LiveScreen(
             display = { value = it }
         )
     }
+    val recording = state.recording && (state.role == Role.CAMERA || state.remoteStatusFresh)
     Column(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
             Modifier.fillMaxWidth(),
@@ -83,16 +84,17 @@ internal fun LiveScreen(
                         selected = state.lens == lens.id,
                         onClick = { CamwichSession.active?.action("lens", lens = lens.id) },
                         label = { Text(lens.label) },
-                        enabled = !state.recording || (state.lens == "front") == (lens.id == "front")
+                        enabled = !recording || (state.lens == "front") == (lens.id == "front")
                     )
                 }
             }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             Button(
-                onClick = { CamwichSession.active?.action(if (state.recording) "stop" else "rec") },
-                enabled = state.recording || state.cameraReady
-            ) { Text(if (state.recording) "STOP" else "REC") }
+                onClick = { CamwichSession.active?.action(if (recording) "stop" else "rec") },
+                enabled = state.linked && (state.role == Role.CAMERA || state.remoteStatusFresh) &&
+                    (recording || state.cameraReady)
+            ) { Text(if (recording) "STOP" else "REC") }
             AssistChip(onClick = { CamwichSession.active?.action("swap") }, label = { Text("Swap") }, enabled = !state.recording)
             if (state.role == Role.REMOTE) {
                 AssistChip(onClick = { CamwichSession.active?.openLatestClip() }, label = { Text("Replay") }, enabled = media.recent != null)
@@ -118,15 +120,7 @@ internal fun LivePicture(
     val sendZoom by rememberUpdatedState(onZoom)
     val finishZoom by rememberUpdatedState(onZoomFinished)
     val toggleFill by rememberUpdatedState(togglePreviewFill)
-    val elapsed by produceState(state.recMs, state.recMs, state.recReceivedAt, state.linked) {
-        value = state.recMs
-        val receipt = state.recReceivedAt ?: return@produceState
-        if (!state.linked) return@produceState
-        while (true) {
-            value = state.recMs + (SystemClock.elapsedRealtime() - receipt).coerceAtLeast(0)
-            delay(100)
-        }
-    }
+    val elapsed = recordingElapsed(state)
     Box(
         modifier.background(Color.Black).then(
             if (isRemote && bitmap != null) Modifier.pointerInput(Unit) {
@@ -163,7 +157,7 @@ internal fun LivePicture(
             )
         }
         if (bitmap == null) Text("Waiting for live picture…", color = Color.White)
-        if (state.recording) {
+        if (state.recording && (state.role == Role.CAMERA || state.remoteStatusFresh)) {
             Text(
                 "● REC  ${recordingTime(elapsed)}",
                 modifier = Modifier.align(Alignment.TopStart).padding(8.dp).background(Color.Black).padding(6.dp),
@@ -175,13 +169,29 @@ internal fun LivePicture(
 
 @Composable
 internal fun SessionWarnings(state: SessionState) {
-    state.error?.takeUnless { it == "STOP not confirmed" }?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
+    listOfNotNull(state.error, state.commandError).distinct().forEach {
+        Text(it, style = MaterialTheme.typography.bodyMedium)
+    }
     if (state.stopUnconfirmed) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("STOP not confirmed", style = MaterialTheme.typography.bodyMedium)
             TextButton(onClick = { CamwichSession.active?.dismissStopWarning() }) { Text("Dismiss") }
         }
     }
+}
+
+@Composable
+internal fun recordingElapsed(state: SessionState): Long {
+    val elapsed by produceState(state.recMs, state.recMs, state.recReceivedAt, state.linked) {
+        value = state.recMs
+        val receipt = state.recReceivedAt ?: return@produceState
+        if (!state.linked) return@produceState
+        while (true) {
+            value = state.recMs + (SystemClock.elapsedRealtime() - receipt).coerceAtLeast(0)
+            delay(100)
+        }
+    }
+    return elapsed
 }
 
 internal fun recordingTime(millis: Long): String {

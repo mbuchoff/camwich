@@ -48,6 +48,23 @@ class ClipCopiesTest {
     }
 
     @Test
+    fun `reopening the Remote clip cache keeps the most recently viewed copies that fit its limits`() {
+        val directory = temp.newFolder()
+        val beforeCrash = ClipCopies(directory, maxBytes = 100, maxClips = 10) { 500_000_000 }
+        val clips = List(6) { ClipRef("phone", "clip-$it") }
+        clips.forEachIndexed { index, ref ->
+            val bytes = ByteArray(if (index == 3) 5 else 2)
+            val file = assertNotNull(beforeCrash.append(ref, part(ref, 0, bytes.size.toLong(), bytes)).file)
+            assertTrue(file.setLastModified(100_000L + index))
+        }
+        val byteLimited = ClipCopies(directory, maxBytes = 6, maxClips = 6) { 500_000_000 }
+        assertEquals(listOf(clips[2], clips[4], clips[5]), clips.filter(byteLimited::has))
+        val countLimited = ClipCopies(directory, maxBytes = 100, maxClips = 2) { 500_000_000 }
+        assertEquals(clips.takeLast(2), clips.filter(countLimited::has))
+        assertEquals(4L, directory.listFiles().orEmpty().sumOf { it.length() })
+    }
+
+    @Test
     fun `a large clip resumes past two GiB and its temporary copy is removed when the viewer closes`() {
         val directory = temp.newFolder()
         val copies = ClipCopies(directory) { 5_000_000_000 }
@@ -68,14 +85,21 @@ class ClipCopiesTest {
 
     @Test
     fun `too little space for a large clip reports the problem without discarding the cache`() {
-        val copies = ClipCopies(temp.newFolder()) { 500_000_000 }
-        val ordinary = ClipRef("a", "small")
-        copies.append(ordinary, part(ordinary, 0, 1, byteArrayOf(32)))
+        var available = 5_000_000_000L
+        val copies = ClipCopies(temp.newFolder()) { available }
+        val first = ClipRef("a", "small")
+        val second = ClipRef("b", "small")
+        copies.append(first, part(first, 0, 1, byteArrayOf(32)))
+        copies.append(second, part(second, 0, 1, byteArrayOf(33)))
         val large = ClipRef("a", "large")
-        val result = copies.append(large, part(large, 0, 3_000_000_000, byteArrayOf(42)))
+        copies.append(large, part(large, 0, 3_000_000_000, byteArrayOf(41)))
+        assertEquals(1L, copies.resume(large))
+        available = 500_000_000
+        val result = copies.append(large, part(large, 1, 3_000_000_000, byteArrayOf(42)))
         assertEquals("Not enough space on this phone", result.error)
         assertEquals(0L, copies.resume(large))
-        assertTrue(copies.has(ordinary))
+        assertContentEquals(byteArrayOf(32), assertNotNull(copies.cached(first)).readBytes())
+        assertContentEquals(byteArrayOf(33), assertNotNull(copies.cached(second)).readBytes())
     }
 
     private fun part(ref: ClipRef, from: Long, total: Long, data: ByteArray) =

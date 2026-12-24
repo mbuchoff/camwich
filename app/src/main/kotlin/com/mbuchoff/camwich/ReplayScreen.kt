@@ -48,6 +48,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
@@ -74,6 +75,9 @@ internal fun ReplayScreen(session: SessionState, media: MediaState, modifier: Mo
     val viewing = media.viewing ?: return
     Column(modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
         MediaHeader("Replay", session, media)
+        if (session.linked && viewing.retry) {
+            Button(onClick = { CamwichSession.active?.retryReplay() }) { Text("Retry full replay") }
+        }
         key(viewing.ref) {
             if (viewing.full == null && viewing.instant == null) {
                 Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
@@ -96,6 +100,7 @@ private fun ReplayPlayer(viewing: ViewingClip, modifier: Modifier) {
     val uri = viewing.full
     val instant = viewing.instant
     val fullTimes by produceState<LongArray?>(null, uri) {
+        if (uri != null) awaitReplayIndex()
         value = uri?.let { file ->
             withContext(Dispatchers.IO) { runCatching { presentationTimes(context, file) }.getOrDefault(LongArray(0)) }
         }
@@ -248,6 +253,7 @@ private fun ReplayPlayer(viewing: ViewingClip, modifier: Modifier) {
     }
 
     val positions = if (showingFull) fullTimes else instantTimes
+    val canStep = positions?.isNotEmpty() == true
     val maxTime = positions?.lastOrNull() ?: instantTimes.lastOrNull() ?: 0L
     val seek: (Long) -> Unit = { target ->
         timeUs = target.coerceIn(0, maxTime)
@@ -327,12 +333,12 @@ private fun ReplayPlayer(viewing: ViewingClip, modifier: Modifier) {
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            StepButton("Previous frame") { count -> step(-count) }
+            StepButton("Previous frame", canStep) { count -> step(-count) }
             Button(enabled = videoError == null || instantTimes.isNotEmpty(), onClick = {
                 if (!play && (maxTime > 0 && timeUs >= maxTime || showingFull && player?.playbackState == Player.STATE_ENDED)) seek(0L)
                 play = !play
             }) { Text(if (play) "Pause" else "Play") }
-            StepButton("Next frame") { count -> step(count) }
+            StepButton("Next frame", canStep) { count -> step(count) }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
             for (rate in listOf(0.25f, 0.5f, 1f)) {
@@ -354,15 +360,15 @@ private fun ReplayPlayer(viewing: ViewingClip, modifier: Modifier) {
 private data class ReplayStill(val index: Int, val image: ImageBitmap)
 
 @Composable
-private fun StepButton(label: String, step: (Int) -> Unit) {
+private fun StepButton(label: String, enabled: Boolean, step: (Int) -> Unit) {
     val current by rememberUpdatedState(step)
     Surface(
         color = MaterialTheme.colorScheme.secondaryContainer,
         shape = MaterialTheme.shapes.small,
-        modifier = Modifier.semantics {
+        modifier = Modifier.semantics(mergeDescendants = true) {
             role = Role.Button
-            onClick(label) { current(1); true }
-        }.pointerInput(Unit) {
+            if (enabled) onClick(label) { current(1); true } else disabled()
+        }.then(if (enabled) Modifier.pointerInput(Unit) {
             coroutineScope {
                 detectTapGestures(onPress = {
                     val repeat = launch(start = CoroutineStart.UNDISPATCHED) {
@@ -375,7 +381,7 @@ private fun StepButton(label: String, step: (Int) -> Unit) {
                     }
                 })
             }
-        }
+        } else Modifier)
     ) {
         Text(label, Modifier.padding(horizontal = 12.dp, vertical = 10.dp))
     }

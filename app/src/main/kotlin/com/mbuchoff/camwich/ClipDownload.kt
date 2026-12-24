@@ -6,15 +6,19 @@ import com.mbuchoff.camwich.protocol.ClipData
 internal class ClipDownload(private val copies: ClipCopies) {
     var active: ClipRef? = null
         private set
+    var total = 0L
+        private set
     private var temporary = false
     private var nextOffset = 0L
     private var selectedAt = 0L
 
-    fun start(ref: ClipRef) {
+    fun start(ref: ClipRef, listedBytes: Long = 0) {
         if (active == ref) return
         cancel()
         copies.prepare(ref)
         active = ref
+        total = listedBytes
+        temporary = copies.isTemporary(total)
         selectedAt = System.currentTimeMillis()
         nextOffset = copies.resume(ref)
     }
@@ -29,6 +33,7 @@ internal class ClipDownload(private val copies: ClipCopies) {
 
     fun receive(ref: ClipRef, chunk: ClipData, viewing: Boolean, activeViewer: () -> ClipRef? = { null }): ClipCopies.Progress? {
         if (active != ref || chunk.offset != nextOffset) return null
+        total = chunk.total
         temporary = copies.isTemporary(chunk.total)
         if (temporary && !viewing) {
             cancel()
@@ -41,6 +46,7 @@ internal class ClipDownload(private val copies: ClipCopies) {
         }
         if (progress.file != null || progress.error != null || progress.percent == 100) {
             active = null
+            total = 0
             temporary = false
         } else {
             nextOffset += chunk.data.size
@@ -56,6 +62,7 @@ internal class ClipDownload(private val copies: ClipCopies) {
     fun cancel() {
         active?.let(copies::discardPartial)
         active = null
+        total = 0
         temporary = false
     }
 }

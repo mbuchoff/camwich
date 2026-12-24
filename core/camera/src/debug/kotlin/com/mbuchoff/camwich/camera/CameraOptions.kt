@@ -1,10 +1,13 @@
 package com.mbuchoff.camwich.camera
 
 import android.annotation.SuppressLint
+import android.database.StaleDataException
+import android.database.sqlite.SQLiteException
 import android.util.Size
 import androidx.camera.core.CameraInfo
 import androidx.camera.core.DynamicRange
 import androidx.camera.video.Recorder
+import java.io.IOException
 
 internal object CameraOptions {
     fun <T> bind(lens: Lens, bind: () -> T): T {
@@ -12,8 +15,34 @@ internal object CameraOptions {
         return bind()
     }
 
+    fun prepareUseCases() {
+        if (CameraFixtures.failCameraConstruction) {
+            CameraFixtures.failCameraConstruction = false
+            error("Fixture use case construction failed")
+        }
+    }
+
+    fun interruptRecording(): Boolean = CameraFixtures.interruptRecording.also { CameraFixtures.interruptRecording = false }
+
     suspend fun recordingStage(stage: String) = CameraFixtures.recordingStage(stage)
     fun freeBytes(library: ClipLibrary): Long = if (CameraFixtures.storageFull) 0 else library.freeBytes
+    fun publishClip(update: () -> Int): Int {
+        if (CameraFixtures.failClipPublication) {
+            CameraFixtures.failClipPublication = false
+            throw IOException("Fixture publication unavailable")
+        }
+        return update()
+    }
+
+    fun <T> queryClipItem(query: () -> T): T {
+        val failure = CameraFixtures.clipQueryFailure
+        CameraFixtures.clipQueryFailure = null
+        when (failure) {
+            "sqlite" -> throw SQLiteException("Fixture item query unavailable")
+            "stale" -> throw StaleDataException("Fixture cursor unavailable")
+        }
+        return query()
+    }
 
     @SuppressLint("RestrictedApi")
     fun profile(id: String, info: CameraInfo): CameraProfile? {
