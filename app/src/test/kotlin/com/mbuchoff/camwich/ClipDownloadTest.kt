@@ -30,15 +30,25 @@ class ClipDownloadTest {
     }
 
     @Test
-    fun `completing a background copy keeps the clip open in Replay within the cache limit`() {
-        val copies = ClipCopies(temp.newFolder(), maxBytes = 6) { 5_000_000_000 }
+    fun `completing a background copy preserves the older watched clip when the cache only fits one`() {
+        val published = mutableListOf<ByteArray>()
+        val copies = ClipCopies(temp.newFolder(), maxBytes = 6, rename = { part, finished ->
+            published += part.readBytes()
+            part.renameTo(finished)
+        }) { 5_000_000_000 }
         val download = ClipDownload(copies)
-        copies.append(second, part(second, 0, 4, byteArrayOf(1, 2, 3, 4)))
+        val watched = byteArrayOf(1, 2, 3, 4)
+        val background = byteArrayOf(5, 6, 7, 8)
+        copies.append(second, part(second, 0, 4, watched), selectedAt = 1_000)
         download.start(first)
 
-        download.receive(first, part(first, 0, 4, byteArrayOf(5, 6, 7, 8)), viewing = false) { second }
+        val result = assertNotNull(download.receive(first, part(first, 0, 4, background), viewing = false) { second })
 
-        assertContentEquals(byteArrayOf(1, 2, 3, 4), assertNotNull(copies.cached(second)).readBytes())
+        assertEquals(2, published.size)
+        assertContentEquals(background, published[1])
+        assertEquals(100, result.percent)
+        assertNull(download.active)
+        assertContentEquals(watched, assertNotNull(copies.cached(second)).readBytes())
         assertNull(copies.cached(first))
     }
 

@@ -84,7 +84,7 @@ class ClipCopiesTest {
     }
 
     @Test
-    fun `running out of space permits a retry from the saved offset and keeps other cached clips`() {
+    fun `low space during a large Replay copy preserves its resume offset and other cached clips`() {
         var available = 5_000_000_000L
         val copies = ClipCopies(temp.newFolder()) { available }
         val first = ClipRef("a", "small")
@@ -104,7 +104,7 @@ class ClipCopiesTest {
     }
 
     @Test
-    fun `restarting Camwich after a background copy is renamed keeps the more recently viewed clip`() {
+    fun `reopening an over-limit cache after a background copy stops just after rename keeps the more recently viewed clip`() {
         val directory = temp.newFolder()
         val first = ClipRef("phone", "viewed")
         val second = ClipRef("phone", "background")

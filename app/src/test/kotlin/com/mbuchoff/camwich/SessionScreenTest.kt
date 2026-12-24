@@ -6,7 +6,7 @@ import kotlin.test.assertEquals
 
 class SessionScreenTest {
     @Test
-    fun `fresh pairing replaces the pairing prompt with Live on both phones when the link is ready`() {
+    fun `the Live route selects the pairing prompt when unlinked and the Live screen for either linked role`() {
         for (role in Role.entries) {
             val pairing = SessionState(role = role, nfcReady = true, waitingForTap = true)
             val connected = pairing.copy(linked = true, waitingForTap = false)
@@ -17,7 +17,7 @@ class SessionScreenTest {
     }
 
     @Test
-    fun `granting camera access changes the linked phone from the permission prompt to Live`() {
+    fun `screen selection chooses Live when a linked Camera phone has camera and microphone access`() {
         val linked = SessionState(linked = true, role = Role.CAMERA, needsCamera = true)
 
         assertEquals(SessionScreen.PROMPT, sessionScreen(linked, MediaState(), nearby = true))

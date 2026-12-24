@@ -8,7 +8,7 @@ import kotlin.test.assertEquals
 
 class ConnectionDiagnosticTest {
     @Test
-    fun `TLS handshake, Hello, and packet failures log the stage and exception type without the exception message`() {
+    fun `TLS handshake, Hello, and packet diagnostic formatting returns only the stage and exception class`() {
         for ((stage, error) in listOf(
             ConnectionStage.HANDSHAKE to SSLHandshakeException("Inert handshake details"),
             ConnectionStage.HELLO to IOException("Inert Hello details"),

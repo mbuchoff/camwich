@@ -30,7 +30,7 @@ class SessionControlsTest {
     @get:Rule val compose = createComposeRule()
 
     @Test
-    fun theRemoteCanFillTheLiveViewAndAdjustCameraZoomFromViewOptions() {
+    fun liveViewOptionsChangeTheFillButtonLabelAndDispatchZoomAndFinalZoom() {
         val actions = Actions()
         val bytes = ByteArrayOutputStream().also { output ->
             val bitmap = Bitmap.createBitmap(16, 9, Bitmap.Config.ARGB_8888)
@@ -52,11 +52,11 @@ class SessionControlsTest {
         compose.onNodeWithText("Fit picture").assertExists()
         assertTrue(actions.calls.isEmpty())
         compose.onNodeWithContentDescription("Camera zoom").performSemanticsAction(SemanticsActions.SetProgress) { it(2.5f) }
-        assertEquals(listOf("zoom" to 2.5f, "zoom" to 2.5f), actions.calls)
+        assertEquals(listOf(Triple("zoom", 2.5f, false), Triple("zoom", 2.5f, true)), actions.calls)
     }
 
     @Test
-    fun newCameraWarningsAndAnUnconfirmedStopAreMarkedForScreenReaderAnnouncement() {
+    fun storageWarningAndUnconfirmedStopExposePoliteAndAssertiveLiveRegions() {
         compose.setContent {
             SessionWarnings(SessionState(error = "Storage full", stopUnconfirmed = true), {})
         }
@@ -69,8 +69,8 @@ class SessionControlsTest {
     }
 
     private class Actions : SessionUiActions {
-        val calls = mutableListOf<Pair<String, Float?>>()
-        override fun action(name: String, lens: String?, zoom: Float?, finalZoom: Boolean) { calls += name to zoom }
+        val calls = mutableListOf<Triple<String, Float?, Boolean>>()
+        override fun action(name: String, lens: String?, zoom: Float?, finalZoom: Boolean) { calls += Triple(name, zoom, finalZoom) }
         override fun openLatestClip() = Unit
         override fun openClips() = Unit
         override fun leaveMedia() = Unit

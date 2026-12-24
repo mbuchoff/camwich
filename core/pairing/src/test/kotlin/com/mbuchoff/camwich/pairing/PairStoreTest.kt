@@ -8,7 +8,7 @@ import kotlin.test.assertTrue
 
 class PairStoreTest {
     @Test
-    fun `failed partner replacement or Forget pairing keeps the saved pair when reopening or restarting Camwich`() {
+    fun `failed partner replacement, Forget pairing, or role writes preserve the earlier pair in memory and storage`() {
         val original = pair("ed153ac1")
         for (replacement in listOf(null, pair("23456abc"), original.withRole(original.role.other(), 1))) {
             val storage = PreferenceFile()

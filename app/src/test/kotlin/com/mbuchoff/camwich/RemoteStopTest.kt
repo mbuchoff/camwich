@@ -55,13 +55,14 @@ class RemoteStopTest {
     }
 
     @Test
-    fun `the Camera honors STOP before capture starts even if the replacement link drops`() = runBlocking {
+    fun `a STOP from the replacement link requests one stop during preparation even if that link drops`() = runBlocking {
         val fixture = Fixture()
         val rec = launch(start = CoroutineStart.UNDISPATCHED) { fixture.receive(10, "rec") }
         fixture.commands.close(fixture.link)
         val replacement = ControlChannel { fixture.answers.add(it.json()) }
         fixture.commands.open(replacement)
         val stop = launch(start = CoroutineStart.UNDISPATCHED) { fixture.receive(1, "stop", replacement) }
+        assertEquals(1, fixture.stopRequests)
         fixture.commands.close(replacement)
         fixture.releasePreparation.complete(Unit)
         rec.join()
@@ -72,7 +73,7 @@ class RemoteStopTest {
     }
 
     @Test
-    fun `link changes and Swap cannot move a STOP to a different recording after the Camera receives it`() = runBlocking {
+    fun `STOP can target the active attempt across links and Swap is accepted only when no attempt is active`() = runBlocking {
         val events = Step.entries.toList()
         for (order in orders(events)) {
             fun index(step: Step) = order.indexOf(step)
@@ -106,7 +107,7 @@ class RemoteStopTest {
     }
 
     @Test
-    fun `while a lens reply waits a STOP sent before REC leaves it alone until a fresh STOP arrives`() = runBlocking {
+    fun `an idle STOP requests no stop and overlapping REC reserves only one attempt while a lens reply waits`() = runBlocking {
         val timeline = Timeline(this)
         val releaseReply = CompletableDeferred<Unit>()
         timeline.blockCommand = releaseReply

@@ -13,16 +13,17 @@ class InstantReplayTest {
     @get:Rule val temp = TemporaryFolder()
 
     @Test
-    fun `an instant replay can read the previous frame at the end of a forty-minute routine`() {
+    fun `the Instant replay reader returns the penultimate frame's bytes from 36,000 frames of varying lengths`() {
         InstantReplay(temp.newFolder()).use { replay ->
             replay.begin(completeBeginning = true)
             repeat(36_000) { index ->
-                replay.frame(LiveFrame(index, 6_543_210L + 66_667L * index, true, byteArrayOf((index % 127).toByte())))
+                val picture = ByteArray(index % 7 + 1) { offset -> ((index + offset) % 127).toByte() }
+                replay.frame(LiveFrame(index, 6_543_210L + 66_667L * index, true, picture))
             }
             assertNotNull(replay.finish()).use { movie ->
                 assertEquals(36_000, movie.pictures.size)
                 assertEquals(2_399_945_333L, movie.pictures.last().timeUs)
-                assertContentEquals(byteArrayOf((35_998 % 127).toByte()), movie.jpeg(35_998))
+                assertContentEquals(byteArrayOf(57, 58, 59, 60, 61), movie.jpeg(35_998))
             }
         }
     }

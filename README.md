@@ -23,9 +23,13 @@ ln -s ../../tools/prepush-check.sh .git/hooks/pre-push
 
 Open Camwich on both phones, allow nearby devices, then touch the phones together. The phone that reads the tap becomes the remote. The camera phone asks for camera and microphone access once the two phones link. The same two phones reconnect automatically. **Swap** changes which phone records without changing the Wi‑Fi Direct host. You can start or stop recording from either phone while linked.
 
+When a phone is unlinked, you can tap from the pairing prompt, **Clips**, or **Replay**. If you tap with a different phone, the new remote can browse the camera phone's existing Camwich clips.
+
 Videos are saved on the camera phone in **Movies/Camwich**. Manage them in Photos or Files. Camwich can list clips it owns. After a reinstall, older clips may still appear in Photos even though Camwich no longer owns them. The remote keeps recent copies in its cache and uses a temporary copy for a clip too large to cache. When a recording is interrupted by a killed process, Camwich removes the unfinished item the next time it opens.
 
-Replay opens when a routine ends while the remote is showing Live. In Replay or Clips, use **Replay** to switch to the newest clip. Step forward or backward one frame or hold a frame control to repeat. Pinch and pan to inspect the image, then double-tap to reset. Sound is available at 1× after the full clip arrives.
+Replay opens when a routine ends while the remote is showing Live. The **Replay** shortcut opens the current camera phone's latest clip. After **Swap**, **Clips** includes both phones' libraries. Clips are listed in MediaStore insertion order, newest first. Each row shows the camera phone's time when **REC** was pressed locally or received from the remote. Older clips without that timestamp show the saved item's time.
+
+Step forward or backward one frame or hold a frame control to repeat. Pinch and pan to inspect the image, then double-tap to reset. Sound is available at 1× after the full clip arrives.
 
 ## Known limitations
 
@@ -33,7 +37,7 @@ When the Pixel 7's screen turns off while filming, the recording may skip about 
 
 ## Pairing and connection
 
-A physical tap while Camwich shows the pairing prompt is the confirmation. Pairing exchanges SHA-256 fingerprints of the phones' public keys and gives the joining phone the credentials for a dedicated Wi-Fi Direct group. Later taps between the paired phones reuse the saved credentials. All app traffic uses mutual TLS 1.3 pinned to those fingerprints, so access to the Wi-Fi Direct group alone does not grant access to Camwich.
+A physical tap while Camwich is on screen and unlinked is the confirmation. Pairing exchanges SHA-256 fingerprints of the phones' public keys and gives the joining phone the credentials for a dedicated Wi-Fi Direct group. Later taps between the paired phones reuse the saved credentials. All app traffic uses mutual TLS 1.3 pinned to those fingerprints, so access to the Wi-Fi Direct group alone does not grant access to Camwich.
 
 The phone that was the camera at pairing time remains the Wi-Fi Direct host and TLS server until the pair is replaced. Both phones run a foreground service to keep the session available when either screen locks.
 

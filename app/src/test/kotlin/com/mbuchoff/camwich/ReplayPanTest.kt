@@ -7,7 +7,7 @@ import kotlin.test.assertEquals
 
 class ReplayPanTest {
     @Test
-    fun `a zoomed portrait Replay stays visible when panned to either edge of a landscape display`() {
+    fun `the calculated pan bounds center a fitted portrait Replay in a landscape viewport`() {
         val bounds = replayPanBounds(IntSize(1200, 600), 0.5f, 3f)
         assertEquals(Offset(0f, 600f), bounds)
         assertEquals(Offset(0f, -600f), Offset(-900f, -900f).boundedBy(bounds))
@@ -15,7 +15,7 @@ class ReplayPanTest {
     }
 
     @Test
-    fun `rotating a zoomed Replay immediately brings its pan within the new display bounds`() {
+    fun `landscape Replay pan is clamped when the viewport changes to portrait`() {
         val initial = replayPanBounds(IntSize(1200, 600), 2f, 2f)
         val rotated = replayPanBounds(IntSize(600, 1200), 2f, 2f)
         val offset = Offset(1_000f, -1_000f).boundedBy(initial)

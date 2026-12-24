@@ -8,7 +8,7 @@ import kotlin.test.assertTrue
 
 class DirectJoinDepartureTest {
     @Test
-    fun `cleanup of a Wi-Fi Direct group formed before link authentication retries after Forget pairing`() = runBlocking {
+    fun `shutdown resumes verified Wi-Fi Direct removal after Forget pairing clears the pair`() = runBlocking {
         val ownership = DirectJoinOwnership<Int>()
         val callbacks = DirectJoinCallbacks()
         ownership.observe("old pair", present = false, matchingJoiner = false, key = null, formed = false)
@@ -39,7 +39,7 @@ class DirectJoinDepartureTest {
     }
 
     @Test
-    fun `a change in the Wi-Fi Direct group identity ends authority to remove it`() = runBlocking {
+    fun `rechecking the group before removal preserves a different group and clears the old removal request`() = runBlocking {
         val ownership = DirectJoinOwnership<Int>()
         ownership.observe("old pair", present = false, matchingJoiner = false, key = null, formed = false)
         ownership.connect("old pair", DirectJoinCallbacks()) { it(DirectActionReply()) }

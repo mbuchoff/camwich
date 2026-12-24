@@ -17,7 +17,7 @@ class DirectRecoveryTest {
     }
 
     @Test
-    fun `after three consecutive Wi-Fi Direct join timeouts Camwich waits for the last join to end before resetting the channel`() = runBlocking {
+    fun `three join timeouts without a group keep channel reset pending until the recovery callback succeeds`() = runBlocking {
         val recovery = DirectRecovery { 0L }
 
         assertFalse(recovery.observeJoin(DirectAttempt.GroupAbsentTimeout))

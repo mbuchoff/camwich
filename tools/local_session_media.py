@@ -446,7 +446,7 @@ def catalog_retry(dev):
     dev.adb("push", str(fixture_clip(dev.output)), target)
     seeded = []
     try:
-        seeded = dev.data("virtual-seed-clips", count=2)
+        seeded = dev.data("virtual-seed-clips", count=3)
         dev.tap(reader=False)
         dev.link()
 
@@ -454,16 +454,25 @@ def catalog_retry(dev):
             dev.send("LIST", dict(before=before, limit=1))
             return dev.outgoing("CLIPS")["body"]
 
+        def only_clip(reply):
+            assert set(reply) == {"clips", "more"} and isinstance(reply["more"], bool), reply
+            item, = reply["clips"]
+            assert set(item) == {"id", "time", "durMs", "bytes", "phone"}, item
+            return item["id"]
+
+        oldest, cursor, newest = seeded
         first = page(None)
-        cursor = first["clips"][0]["id"]
-        assert first["more"] and cursor == seeded[-1], first
+        assert first["more"] and only_clip(first) == newest, first
+        middle = page(newest)
+        assert middle["more"] and only_clip(middle) == cursor, middle
         dev.hook("virtual-fail-clip-page", before=cursor)
         unavailable = page(cursor)
         assert unavailable.get("unavailable") is True, unavailable
         dev.hook("delete-test-clip", clip=cursor)
         seeded.remove(cursor)
         second = page(cursor)
-        assert second["clips"][0]["id"] == seeded[0] and not second.get("unavailable"), second
+        assert only_clip(second) == oldest, second
+        assert only_clip(page(None)) == newest
         exhausted = page("0-0")
         assert exhausted == {"clips": [], "more": False}, exhausted
 

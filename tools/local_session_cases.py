@@ -5,6 +5,7 @@ import json
 import re
 import struct
 import subprocess
+import sys
 import time
 
 from local_session_transport import PACKAGE, PEER, OTHER, wait
@@ -49,12 +50,39 @@ def fill_session(dev):
 
 def capture_recovery(dev):
     created = []
+    original_failure = False
     try:
         capture_delayed_recordings(dev, created)
+    except BaseException:
+        original_failure = True
+        raise
     finally:
-        dev.hook("virtual-recording-release")
-        for clip in created:
-            dev.hook("delete-test-clip", clip=clip)
+        failures = cleanup_captured_clips(dev, created)
+        if failures:
+            failed_steps = ", ".join(f"{step} ({type(error).__name__})" for step, error in failures)
+            message = f"Recording fixture cleanup failed for {failed_steps}"
+            if original_failure:
+                print(message, file=sys.stderr, flush=True)
+            else:
+                raise RuntimeError(message) from failures[0][1]
+
+
+def cleanup_captured_clips(dev, created):
+    failures = []
+
+    def attempt(step, action):
+        try:
+            action()
+        except Exception as error:
+            failures.append((step, error))
+
+    attempt("release held recording", lambda: dev.hook("virtual-recording-release"))
+    if created:
+        # The deletion hook resolves owned IDs through the active Camwich service.
+        attempt("relaunch Camwich", dev.launch)
+    for clip in dict.fromkeys(created):
+        attempt(f"delete fixture clip {clip}", lambda: dev.hook("delete-test-clip", clip=clip))
+    return failures
 
 
 def capture_delayed_recordings(dev, created):
@@ -347,7 +375,7 @@ def clip_marker_failure(dev, fail_publication=False):
         tracks = json.loads(subprocess.check_output(
             ["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(clip_path)], text=True))["streams"]
         assert {"video", "audio"} <= {track["codec_type"] for track in tracks}
-        print(f"PASS Exact completed row {row} is a playable clip after marker failure and app restart "
+        print(f"PASS Exact completed row {row} is public with audio and video tracks after marker failure and app restart "
               f"(first publication failed={fail_publication})", flush=True)
     finally:
         if saved:
@@ -376,7 +404,7 @@ def clip_recovery_isolation(dev):
         saved = answer.get("clip")
         assert answer["ok"] and saved, answer
         assert dev.hook("virtual-clip-exists", clip=saved) == "true"
-        print("PASS An unavailable pending row leaves another row recoverable and a new recording saveable", flush=True)
+        print("PASS Unavailable and unfinished pending rows have distinct outcomes and a new recording saves", flush=True)
     finally:
         if saved:
             dev.hook("delete-test-clip", clip=saved)
@@ -557,13 +585,14 @@ def camera_open_ownership(dev):
         wait("swapped Remote requests Clips", swapped)
         assert any(packet["type"] == "ANSWER" and packet["body"]["id"] == 801 and packet["body"]["ok"]
                    for packet in packets)
+        assert not any(packet["type"] in ("CAMERA_INFO", "STATUS") for packet in packets), packets
         assert dev.state()["role"] == "remote"
     finally:
         dev.hook("virtual-recording-release")
     time.sleep(0.4)
     late = [packet["type"] for packet in dev.data("virtual-outgoing") if packet["type"] in ("CAMERA_INFO", "STATUS")]
     assert not late, late
-    print("PASS Camera opening reports only its unavailable Status, and the detached Camera sends nothing after Swap", flush=True)
+    print("PASS Held Camera opening sends unavailable Status. No Camera info or Status follows Swap or release.", flush=True)
 
 
 def replacement(dev):
@@ -697,7 +726,7 @@ def camera_ready_and_recovery(dev):
     dev.outgoing("STATUS", lambda row: row["error"] == "Camera is opening" and not row["rec"])
     dev.hook("virtual-recording-release")
     dev.outgoing("STATUS", lambda row: row["error"] is None and row["lens"] != "")
-    print("PASS a new Camera reports unavailable while opening and ready after OPEN", flush=True)
+    print("PASS held Camera opening reports unavailable Status, then a clear Status after release", flush=True)
 
     previous = dev.hook("virtual-latest-clip")
     saved = []
@@ -721,7 +750,7 @@ def camera_ready_and_recovery(dev):
         answer = dev.outgoing("ANSWER", lambda row: row["id"] == 52)["body"]
         assert answer["ok"] and answer["clip"] != saved[0]
         saved.append(answer["clip"])
-        print("PASS OPEN restores readiness after Finalize and the same Remote can record and save another clip", flush=True)
+        print("PASS OPEN during held Finalize leaves the same Remote able to save another clip after release", flush=True)
     finally:
         dev.hook("virtual-recording-release")
         recent = dev.hook("virtual-latest-clip")
@@ -777,7 +806,8 @@ def telephoto_fallback(dev):
     dev.link()
     try:
         info = dev.outgoing("CAMERA_INFO", lambda row: any(lens["id"] == "telephoto" for lens in row["lenses"]))["body"]
-        assert info["zoomMax"] >= 2.5, info["zoomMax"]
+        preset = next(lens["zoom"] for lens in info["lenses"] if lens["id"] == "telephoto")
+        assert info["zoomMax"] >= preset + 0.25, info
         dev.send("COMMAND", dict(id=41, do="lens", lens="telephoto"))
         assert dev.outgoing("ANSWER", lambda row: row["id"] == 41)["body"]["ok"]
         ratios = []
@@ -785,14 +815,15 @@ def telephoto_fallback(dev):
         def restored_preset():
             ratios.extend(packet["body"]["zoom"] for packet in dev.data("virtual-outgoing")
                           if packet["type"] == "STATUS" and packet["body"]["lens"] == "telephoto")
-            raised = [index for index, ratio in enumerate(ratios) if ratio >= 2.5]
-            return bool(raised) and 2 in ratios[raised[-1] + 1:]
+            raised = [index for index, ratio in enumerate(ratios) if ratio > preset + 0.01]
+            return bool(raised) and any(abs(ratio - preset) < 0.01 for ratio in ratios[raised[-1] + 1:])
 
-        wait("Telephoto returns to 2× after unsuccessful probing", restored_preset)
+        wait("Telephoto returns to the advertised preset after unsuccessful probing", restored_preset)
         dev.data("virtual-outgoing")
-        dev.send("COMMAND", dict(id=42, do="zoom", zoom=2.2))
+        ratio = preset + 0.2
+        dev.send("COMMAND", dict(id=42, do="zoom", zoom=ratio))
         assert dev.outgoing("ANSWER", lambda row: row["id"] == 42)["body"]["ok"]
-        dev.outgoing("STATUS", lambda row: 2.19 < row["zoom"] < 2.21)
+        dev.outgoing("STATUS", lambda row: abs(ratio - row["zoom"]) < 0.01)
         assert not any(packet["type"] == "CAMERA_INFO" for packet in dev.data("virtual-outgoing"))
         print("PASS an unavailable Telephoto restores its preset, and ratio-only zoom sends no redundant Camera info", flush=True)
     finally:

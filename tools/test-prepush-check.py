@@ -93,7 +93,7 @@ class HistoryGuard(unittest.TestCase):
             self.assertNotEqual(0, result.returncode)
             self.assertNotIn(value, result.stderr)
 
-    def test_a_quoted_pairing_passphrase_blocks_a_push_and_fails_pr_draft_validation(self):
+    def test_a_quoted_pairing_passphrase_blocks_pushes_for_files_or_commit_messages_and_fails_pr_draft_checks(self):
         self.env.pop("CAMWICH_PRIVATE_VALUES_FILE")
         value = "b" * 16
         fragment = json.dumps("pass") + ": " + json.dumps(value)
@@ -108,6 +108,7 @@ class HistoryGuard(unittest.TestCase):
         for result in (history, draft, message):
             self.assertNotEqual(0, result.returncode)
             self.assertNotIn(value, result.stderr)
+            self.assertNotIn(value, result.stdout)
         body.write_text('"pass": true')
         self.assertEqual(0, self.guard("--text", body).returncode)
 

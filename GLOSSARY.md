@@ -33,7 +33,7 @@ Holding two phones back to back while the phone is unlinked and Camwich is on sc
 _Avoid_: bump, NFC share
 
 **Pairing prompt**:
-The full-screen "Hold the phones back to back to pair." message a phone shows whenever it isn't linked to its **Pair**. On the **Remote** it takes the place of the **Live view** only; **Replay** and the clip browser stay open if they already were, but the prompt has no buttons to open them.
+The screen an unlinked phone uses to show pairing or reconnecting instructions. For a new pair, it says "Tap phones to pair" and "Open Camwich on both phones and touch them together." On the **Remote** it replaces the **Live view**. **Replay** and the clip browser can stay open if they were already open.
 
 **Forget pairing**:
 Long-press on the pairing prompt, then confirm: deletes this phone's pair, network credentials and partner key. The other phone keeps its pair until a tap makes a new one.

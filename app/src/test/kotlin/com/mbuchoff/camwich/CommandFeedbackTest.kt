@@ -6,7 +6,7 @@ import kotlin.test.assertNull
 
 class CommandFeedbackTest {
     @Test
-    fun `a REC refusal still appears when a later zoom succeeds first`() {
+    fun `recording feedback shows a delayed REC refusal after a newer zoom succeeds`() {
         val feedback = CommandFeedback()
         feedback.complete(2, "zoom", null)
         feedback.complete(1, "rec", "Storage full")
@@ -14,7 +14,7 @@ class CommandFeedbackTest {
     }
 
     @Test
-    fun `a successful REC clears its earlier refusal even when a later lens selection succeeds first`() {
+    fun `a successful REC reply clears its earlier refusal after a newer lens reply succeeds`() {
         val feedback = CommandFeedback()
         feedback.complete(1, "rec", "Storage full")
         feedback.complete(3, "lens", null)
@@ -23,7 +23,7 @@ class CommandFeedbackTest {
     }
 
     @Test
-    fun `an active recording keeps a lens refusal visible and clears an earlier REC refusal`() {
+    fun `active recording clears REC refusals and keeps lens refusals`() {
         val feedback = CommandFeedback()
         feedback.complete(1, "rec", "Storage full")
         feedback.recordingStarted(2)
